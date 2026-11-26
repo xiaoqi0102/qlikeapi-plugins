@@ -454,6 +454,21 @@ def _log_convert_material(parent_id, meta: dict, provider: str, model: str,
                              kind="convert", token=row["token"], token_id=row["token_id"])
 
 
+def _jsonable(obj, _depth: int = 0):
+    """把 meta 里不能 JSON 化的东西（multipart 的原始字节）换成一句描述 —— 只给 dry-run 回显用。"""
+    if isinstance(obj, (bytes, bytearray)):
+        return f"<binary {len(obj)} bytes>"
+    if _depth > 6:
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v, _depth + 1) for v in obj]
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    return str(obj)
+
+
 def _countable_failure(status: int | None) -> bool:
     """这次失败要不要算到「渠道连续失败」里（够数就自动停用该渠道）。"""
     if status is None:                 # 连接失败/超时
@@ -511,7 +526,12 @@ def invoke_provider(p: dict, body: dict, edit: bool, access: dict | None = None,
         tried.add(idx)
         headers = protocols.auth_headers((meta or {}).get("auth_mode") or p.get("auth_mode") or "bearer", secret)
         try:
-            status, up_json, up_text = protocols.call_upstream(url, headers, up_body)
+            _files = (meta or {}).get("multipart_files")
+            _data = (meta or {}).get("multipart_data")
+            # 只在真需要 multipart 时才多传参数：普通 JSON 转发保持原调用形态，
+            # 老的单测/第三方 hook 不会被新参数打挂。
+            _extra = {"files": _files, "data": _data} if (_files or _data) else {}
+            status, up_json, up_text = protocols.call_upstream(url, headers, up_body, **_extra)
         except Exception as e:
             _cooldown_key(provider, idx, None, attempt)
             last = (502, f"upstream request failed: {e!r}")
@@ -724,7 +744,7 @@ def _handle(provider: str, request: Request, edit: bool, dry: bool = False, prob
             shown["contents"] = f"<{len(json.dumps(up_body.get('contents'), ensure_ascii=False))} 字节 contents（含参考图 base64）>"
         return JSONResponse({"dry_run": True, "provider": provider, "plugin": p.get("protocol"),
                              "operations": ch.info()["operations"] if ch else [],
-                             "url": url, "upstream_body": shown, "meta": meta})
+                             "url": url, "upstream_body": shown, "meta": _jsonable(meta)})
 
     # 直连面同样过并发闸门：拿不到槽位就 503 + Retry-After，别把上游打爆
     limit = gate.limit_of(p)

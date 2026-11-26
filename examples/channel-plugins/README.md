@@ -19,3 +19,13 @@
 - 落地方式：面板「渠道插件 → 添加插件」贴源码 → 校验 → 安装；或直接写进 `data/plugins/tudou.py`（保存即热重载）。
 - 实例参数：`protocol=tudou`、`base_url=https://api.ai-tudou.net`、`auth_mode=bearer`、key 填站点 API Key。
   建议 `priority` 给低值当**兜底**，避免把既有渠道的流量抢走。
+
+## lupi.py —— 噜皮生图（异步任务）
+
+- 站点：https://image.mlgb7.com （Bearer；免费额度靠每日签到，`site_type=manual`）
+- 提交异步任务（202 + `task_id`）→ 轮询 `GET /api/image-tasks?ids=…` 取图；
+  **强制 `async=true`**，避免前置 Cloudflare 在同步模式下 524 掐断。
+- 参考图只认 `POST /v1/images/edits` 的 **multipart 文件上传**（`image=@file`）：
+  JSON 里塞 data URI 它会收下但**静默忽略**，表现为「参考图不生效」。
+- 落地方式同上面 tudou.py：写进 `data/plugins/lupi.py`（保存即热重载）。
+- 实例参数：`protocol=lupi`、`base_url=https://image.mlgb7.com`、`auth_mode=bearer`。

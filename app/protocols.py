@@ -45,10 +45,28 @@ def mask_headers(headers: dict) -> dict:
             for k, v in headers.items()}
 
 
-def call_upstream(url: str, headers: dict, body: dict, timeout: float | None = None) -> tuple[int, Any, str]:
-    """打上游。timeout 只给探活用（正常转发走客户端长超时，图片生成可能几十秒）。"""
+def call_upstream(url: str, headers: dict, body: dict | None,
+                  timeout: float | None = None,
+                  files: Any = None, data: dict | None = None) -> tuple[int, Any, str]:
+    """打上游。timeout 只给探活用（正常转发走客户端长超时，图片生成可能几十秒）。
+
+    files / data 非空时改走 **multipart/form-data**：有的上游只收 multipart 文件上传
+    （例如噜皮的 /v1/images/edits），JSON 里塞 data URI 它照样回 200，但参考图被静默忽略。
+    """
     kw = {"timeout": timeout} if timeout else {}
-    r = HTTP.post(url, headers=headers, json=body, **kw)
+    if files or data:
+        # multipart 的 boundary 必须由 httpx 自己写，手动带的 Content-Type 会让 body 解析失败
+        h = {k: v for k, v in (headers or {}).items() if k.lower() != "content-type"}
+        # 关键：multipart 时文本字段必须随 data 一起发。调用方只给了 files、没给 data 时，
+        # 必须回落到请求体（model/prompt/n/size 等）——否则上游只收到图片文件，
+        # 会直接报 "prompt is required"（噜皮 edits 面踩过这个坑）。
+        form = data if data is not None else {
+            k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v)
+            for k, v in (body or {}).items() if v is not None
+        }
+        r = HTTP.post(url, headers=h, data=form, files=files, **kw)
+    else:
+        r = HTTP.post(url, headers=headers, json=body or {}, **kw)
     try:
         return r.status_code, r.json(), r.text
     except Exception:
@@ -596,6 +614,14 @@ def build_openai_images(p: dict, body: dict, edit: bool = False) -> tuple[str, d
     removed = apply_removals(up, [f for f in flat if "." in f or "*" in f] + nested)
     # 数字字段规范化：客户端把 "n"/"seed" 发成字符串时，Go 系上游会 400（见 utils.coerce_numeric_fields）
     up = utils.coerce_numeric_fields(up)
+    # output_compression 只对 jpeg / webp 有意义。PNG 下带着它会被严格上游直接 400
+    # （实测 orbitix：output_compression requires output_format=jpeg or output_format=webp）。
+    # 删掉不改变出图结果（PNG 无损），但能省掉一次注定失败的上游往返。
+    if "output_compression" in up:
+        _fmt = str(up.get("output_format") or "").lower().lstrip(".")
+        if _fmt not in ("jpeg", "jpg", "webp"):
+            up.pop("output_compression", None)
+            removed.append("output_compression（仅 jpeg/webp 有效，已剔除）")
     size_meta: dict = {}
     if up.get("size"):
         dec = utils.snap_size(up["size"], up_model, size_mode(p))

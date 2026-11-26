@@ -1,3 +1,21 @@
+## v3.21.6 — 2026-11-26
+
+### 修（严重）：multipart 转发把文本字段全丢了 → 上游报 `prompt is required`
+
+- **现象**：所有走「改图（带参考图）」的请求，网关转发给上游后一律 400
+  `{"message": "prompt is required", "type": "invalid_request_error"}`，重试无效。
+- **根因**：`protocols.call_upstream()` 在 `files` 非空时改走 `multipart/form-data`，
+  但只把 `files` 传给了 httpx，**`data` 从未回填请求体** —— 实际报文里只有图片二进制流，
+  `prompt`/`model`/`n`/`size` 一个文本字段都没有。上游诚实地回「没有 prompt」。
+  与「客户端没传 prompt」毫无关系（日志里 `request_json` 明明有 prompt）。
+- **修复**：`files` 存在而 `data` 为空时，回落到 `body` 的文本字段（list/dict 用 JSON 序列化），
+  一并作为 multipart 的表单字段发出；调用方显式给了 `data` 时仍以 `data` 为准。
+- **兼容**：`relay.invoke_provider` 改成「只有真需要 multipart 时才多传 `files`/`data`」，
+  普通 JSON 转发保持原调用签名 —— 避免打挂既有单测与第三方 hook。
+- **回归测试**：新增 `test_multipart_keeps_text_fields_when_only_files_given` 与
+  `test_multipart_explicit_data_wins`（断言报文里必须有 prompt/model/n/size）。
+- **实测**：修复前 → 400 `prompt is required`；修复后 → 上游 202 + 图片 URL（同一张 1.8MB 参考图）。
+
 ## v3.21.5 — 2026-10-10
 
 ### 新：KPI 迷你趋势线 + 环比；日志详情改用可折叠 JSON 树

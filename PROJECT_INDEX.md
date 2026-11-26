@@ -16,7 +16,7 @@
 
 | 项 | 值 |
 |---|---|
-| 当前版本 | **3.21.4**（2026-10-09，见 `CHANGELOG.md` 顶部） |
+| 当前版本 | **3.21.6**（2026-11-26，见 `CHANGELOG.md` 顶部） |
 | 仓库 / 分支 | `github.com/xiaoqi0102/qlikeapi-plugins` / `main`，MIT |
 | 运行形态 | 单容器 `qlikeapi-plugins`（healthy），端口 `127.0.0.1:18673`，单 SQLite 落库 |
 | 部署目录 | `/opt/qlikeapi-plugins`（`docker compose up -d --build` 构建） |

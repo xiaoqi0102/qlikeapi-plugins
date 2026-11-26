@@ -190,15 +190,25 @@ def test_string_numbers_coerced_to_numbers():
     """
     body = {"model": "gpt-image-2", "prompt": "换装", "n": "1", "seed": "42",
             "size": "2048x1152", "quality": "high", "output_compression": "80",
+            "output_format": "jpeg",
             "temperature": "0.8", "background": "auto"}
     _, up, _ = protocols.build_openai_images(GEMINI_P, body)
     assert up["n"] == 1 and isinstance(up["n"], int)
     assert up["seed"] == 42 and isinstance(up["seed"], int)
+    # output_compression 仅 jpeg/webp 有效：给 jpeg 才保留，且字符串要转成数字
     assert up["output_compression"] == 80
     assert up["temperature"] == 0.8
     assert up["size"] == "2048x1152"                    # 尺寸串不能动
     assert up["quality"] == "high" and up["background"] == "auto"   # 非数字串原样
     assert isinstance(body["n"], str)                   # 不改调用方的入参
+
+
+def test_output_compression_dropped_for_png():
+    """output_compression 在 PNG 下会被严格上游直接 400（实测 orbitix）→ 必须剔除。"""
+    _, up, _ = protocols.build_openai_images(
+        GEMINI_P, {"model": "gpt-image-2", "prompt": "x", "output_format": "png",
+                   "output_compression": "80"})
+    assert "output_compression" not in up
 
 
 def test_non_numeric_numbers_left_alone():
@@ -342,3 +352,58 @@ def test_extract_urls_takes_url_key_verbatim():
 def test_extract_urls_empty_payload():
     assert protocols.extract_urls(None) == ([], "")
     assert protocols.extract_urls({}) == ([], "")
+
+
+# ---------------------------------------------------------------- multipart 文本字段
+def test_multipart_keeps_text_fields_when_only_files_given(monkeypatch):
+    """回归：噜皮 /v1/images/edits 只收 multipart。调用方只给 files 不给 data 时，
+    文本字段（prompt/model/n/size）必须随 body 一起发出去 —— 否则上游只收到图片，
+    直接报 "prompt is required"（2026-11-26 线上事故）。"""
+    import httpx
+
+    seen = {}
+
+    class _HTTP:
+        @staticmethod
+        def post(url, headers=None, data=None, files=None, **kw):
+            req = httpx.Request("POST", url, headers=headers, data=data, files=files)
+            req.read()
+            seen["body"] = req.content
+            seen["headers"] = dict(headers or {})
+            return httpx.Response(202, json={"task_id": "t1"},
+                                  request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(protocols, "HTTP", _HTTP)
+    files = [("image", ("ref.png", b"\x89PNG\r\n", "image/png"))]
+    body = {"model": "gpt-image-2.5-flare", "prompt": "改成蓝色", "n": 1, "size": "1024x1024"}
+    status, payload, _ = protocols.call_upstream(
+        "https://up.example.com/v1/images/edits",
+        {"Authorization": "Bearer k", "Content-Type": "application/json"},
+        body, files=files)
+
+    assert status == 202
+    raw = seen["body"]
+    for field in ("prompt", "model", "size", "n"):
+        assert f'name="{field}"'.encode() in raw, f"缺少文本字段 {field}"
+    assert "改成蓝色".encode() in raw
+    # multipart 的 content-type 必须交给 httpx 自动生成（带头会解析失败）
+    assert "content-type" not in {k.lower() for k in seen["headers"]}
+
+
+def test_multipart_explicit_data_wins(monkeypatch):
+    """调用方显式给了 data 时以 data 为准（不被 body 覆盖）。"""
+    import httpx
+
+    seen = {}
+
+    class _HTTP:
+        @staticmethod
+        def post(url, headers=None, data=None, files=None, **kw):
+            seen["data"] = data
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(protocols, "HTTP", _HTTP)
+    protocols.call_upstream("https://up.example.com/x", {}, {"prompt": "BODY", "model": "m"},
+                            files=[("image", ("a.png", b"x", "image/png"))],
+                            data={"prompt": "DATA"})
+    assert seen["data"] == {"prompt": "DATA"}
