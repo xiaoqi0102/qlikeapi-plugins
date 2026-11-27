@@ -531,6 +531,15 @@ def invoke_provider(p: dict, body: dict, edit: bool, access: dict | None = None,
             # 只在真需要 multipart 时才多传参数：普通 JSON 转发保持原调用形态，
             # 老的单测/第三方 hook 不会被新参数打挂。
             _extra = {"files": _files, "data": _data} if (_files or _data) else {}
+            # 渠道级超时：options.timeout_s（秒）覆盖全局 QLIKEAPI_TIMEOUT。
+            # 慢上游（例如只支持 1K 的公益站遇到 2K 高清编辑会一直挂住）到点就失败，
+            # 立刻换下一条链路，不让客户端干等十几分钟。
+            _tmo = (p.get("options") or {}).get("timeout_s")
+            if _tmo:
+                try:
+                    _extra["timeout"] = float(_tmo)
+                except (TypeError, ValueError):
+                    pass
             status, up_json, up_text = protocols.call_upstream(url, headers, up_body, **_extra)
         except Exception as e:
             _cooldown_key(provider, idx, None, attempt)

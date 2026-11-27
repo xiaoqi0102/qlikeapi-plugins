@@ -1,3 +1,16 @@
+## v3.21.7 — 2026-11-27
+
+### 新：渠道级超时 `options.timeout_s`（慢上游到点即失败，不让客户端干等）
+
+- **背景**：`gpt-image-2.6-flare` 的 2K 高清编辑被路由到 orbitix（公益站·仅 1K），上游把请求挂住不返回，
+  撑满全局 `QLIKEAPI_TIMEOUT=900s` 才判死；客户端在 ~612s 先断开（反代 499），网关 915s 后才落 503
+  —— 用户侧表现就是「一直转圈最后失败」。
+- **改动**：`relay.invoke_provider()` 读取 `provider.options.timeout_s`（秒），作为
+  `protocols.call_upstream(..., timeout=)` 传给 httpx；未配该字段的渠道行为完全不变。
+- **实测（零成本）**：临时渠道指向「只 accept 不回包」的本地黑洞，`timeout_s=8`
+  → 8.02s 返回 503 `502: upstream request failed: ReadTimeout('timed out')`，证明按渠道生效。
+- **配置**：`orbitix` 的 `options` 追加 `timeout_s: 150`（改库即时生效，不用重建）。
+
 ## v3.21.6 — 2026-11-26
 
 ### 修（严重）：multipart 转发把文本字段全丢了 → 上游报 `prompt is required`
