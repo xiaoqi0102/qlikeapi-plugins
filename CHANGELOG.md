@@ -1,3 +1,18 @@
+## 2026-12-03 — 新增外挂插件：百里算力（`bailisuanli`）生图渠道
+
+> 只加插件与示例留档，**未改应用代码**，`app/main.py` 版本仍为 3.21.7。
+
+- **站点**：https://bailisuanli.cn（Bearer，`sk-bl…`；余额只能登录网页看 → `site_type=manual`）。
+- **口径（实测，非文档臆测）**：
+  - `POST /v1/images/generations` JSON 正常，`size` 原样生效（1024x1024 上游放大成 1254x1254；
+    2048x1536 / 3840x2160 精确），响应 `data[]` 同时带 `url` + `b64_json` + `mime_type/width/height`，jpeg；
+  - `POST /v1/images/edits` **只认 multipart/form-data**：JSON 体字段齐全也回 `{"error":{"message":"缺少 model"}}`；
+    `image=<公网 URL>` 要上游自己去拉，imgbb 对机房 IP 回 503（提示「本次未扣费」）；`image=@file` 才稳定。
+- **插件做法**：`ref_input="base64"` + 改图面强制 multipart 文件上传（relay 先把 URL 内联成 data URI，
+  插件只解码，绝不让上游去拉第三方图床）；有参考图时一律改走 edits。
+- **验收**：`/up/bailisuanli/v1/models` 7 个 gpt-image 模型；纯文生 2K 29.3s 200；带 2 张参考图的改图
+  125.2s 200；`/healthz` `plugin_errors` 为空。
+
 ## v3.21.7 — 2026-11-27
 
 ### 新：渠道级超时 `options.timeout_s`（慢上游到点即失败，不让客户端干等）

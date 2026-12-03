@@ -29,3 +29,18 @@
   JSON 里塞 data URI 它会收下但**静默忽略**，表现为「参考图不生效」。
 - 落地方式同上面 tudou.py：写进 `data/plugins/lupi.py`（保存即热重载）。
 - 实例参数：`protocol=lupi`、`base_url=https://image.mlgb7.com`、`auth_mode=bearer`。
+
+## bailisuanli.py —— 百里算力（gpt-image 生图）
+
+- 站点：https://bailisuanli.cn （Bearer，密钥形如 `sk-bl…`；文档 https://bailisuanli.cn/docs；`site_type=manual`，余额只能登录网页看）
+- 自述「标准 OpenAI 兼容」，但实测有两条硬口径：
+  - `POST /v1/images/generations` 走 JSON 正常，`size` 原样生效（1024x1024 上游会放大成 1254x1254；
+    2048x1536 / 3840x2160 精确），响应 `data[]` 固定同时带 `url` + `b64_json` + `mime_type/width/height`，输出 jpeg；
+  - `POST /v1/images/edits` **只认 multipart/form-data**：JSON 体哪怕字段齐全也回 `{"error":{"message":"缺少 model"}}`；
+    `image=<公网 URL>` 时上游自己去拉，imgbb 这类图床对机房 IP 回 503（提示「本次未扣费」）；`image=@file` 才稳。
+- 因此插件声明 `ref_input="base64"`：relay 先把公网 URL 在内存里下成 data URI，插件只解码成 multipart 文件，
+  **绝不让上游去拉第三方图床**。有参考图时一律改走 edits（generations 里塞 image 数组不保证生效）。
+- 实例参数：`protocol=bailisuanli`、`base_url=https://bailisuanli.cn`、`auth_mode=bearer`、
+  `model_map` 只放 gpt-image 系列（上游还有 seedream / nano-banana，本插件默认不接）。
+- 成本价：gpt-image-2 ¥0.0085/张、2.5 系 ¥0.0088/张、2.6 系 ¥0.01/张（官网价）。
+
