@@ -1,3 +1,18 @@
+## 2026-12-04 — 新增外挂插件：LowSeek（`lowseek`）生图渠道
+
+> 只加插件与示例留档，**未改应用代码**，`app/main.py` 版本仍为 3.21.7。
+
+- **站点**：https://api.lowseek.ai/v1（Bearer；无公开文档，口径全部实测；余额只能登录网页看 → `site_type=manual`）。
+- **三处硬口径**：
+  - 不传 `response_format` 时**只回 b64_json**（PNG 约 2MB，比 url 慢一倍）→ 插件默认钉 `url`；
+  - `/v1/images/edits` 只认 multipart 文件上传（JSON 体回 `images[].image_url is required`）；
+  - 参考图塞 data URI 会 400 `upstream_text_reply`（上游把 base64 当聊天内容）。
+- **插件做法**：`ref_input="base64"` + 改图面 multipart 文件上传（与 bailisuanli 同一套）。
+- **计费**：按最长边 ≤1024 ¥0.005 / ≤2048 ¥0.006 / >2048 ¥0.02，`model_prices` 按 2K 档记 0.006，
+  分档规则写进 note。
+- **验收**：7 个 gpt-image 模型；纯文生 2048x1536 → 21.5s 200 返回 url；带 2 张参考图的改图
+  → 51.7s 200 返回 url；成片 PNG 2048x1536 5.1MB 落盘校验正常；`/healthz` `plugin_errors` 为空。
+
 ## 2026-12-03 — 新增外挂插件：百里算力（`bailisuanli`）生图渠道
 
 > 只加插件与示例留档，**未改应用代码**，`app/main.py` 版本仍为 3.21.7。

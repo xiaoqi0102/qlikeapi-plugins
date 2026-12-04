@@ -44,3 +44,19 @@
   `model_map` 只放 gpt-image 系列（上游还有 seedream / nano-banana，本插件默认不接）。
 - 成本价：gpt-image-2 ¥0.0085/张、2.5 系 ¥0.0088/张、2.6 系 ¥0.01/张（官网价）。
 
+
+## lowseek.py —— LowSeek（gpt-image 生图 · 按尺寸计费）
+
+- 站点：https://api.lowseek.ai/v1（Bearer，`sk-…`；站方无公开文档，口径为实测；`site_type=manual`）
+- **默认只回 b64_json**（PNG 约 2 MB、慢一倍）→ 传 `"response_format":"url"` 才回 `url`（400 B、快一倍）。
+  插件默认钉成 url，只有客户端明确要 `b64_json` 时才保留。
+- `POST /v1/images/edits` 三种写法只有一种稳：
+  - JSON + `image:[url]` → 400 `images[].image_url is required`
+  - JSON + `images:[{image_url: URL}]` → 200（要上游自己去拉这个 URL）
+  - JSON + `images:[{image_url: data URI}]` → 400 `upstream_text_reply`（上游把 base64 当聊天）
+  - multipart `image=@file`（可重复）→ 200 ✅
+- 插件做法同 bailisuanli：`ref_input="base64"`，参考图由 relay 内联、插件解码成 multipart 文件。
+- 计费按**最长边**：≤1024 ¥0.005/张、≤2048 ¥0.006/张、>2048 ¥0.02/张。
+  2560x1440 / 1536x2304 / 1600x2400 都按 4K 计费；要 2K 价用 2048x1152 / 2048x1536 / 1365x2048。
+- 实测尺寸：1024x1024 → 上游回 1254x1254；2048x1536 精确。
+
