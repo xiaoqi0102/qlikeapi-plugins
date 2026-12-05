@@ -478,6 +478,13 @@ def _post_station(host: str, raw: bytes, mime: str, filename: str, kind: str,
     return str(url), exp
 
 
+def upload_station(host: str, raw: bytes, mime: str, filename: str = "") -> str:
+    """给 `imagehost` 复用的入口：参考图 → 上游自托管文件站直链（Key 取「素材中转」配置）。"""
+    name = filename or _safe_name("", mime, "image")
+    url, _exp = _post_station(host, raw, mime or "image/png", name, "image", settings())
+    return url
+
+
 def upload_material(raw: bytes, mime: str, filename: str = "", cfg: dict | None = None,
                     target: str = "", trace: dict | None = None) -> tuple[str, str]:
     """按候选链上传，返回 (公网直链, 站点 id)；全挂抛 UploadFailed。

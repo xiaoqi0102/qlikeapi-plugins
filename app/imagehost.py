@@ -56,6 +56,13 @@ HOSTS: dict[str, dict] = {
     "zero_x0": {"label": "0x0.st", "endpoint": "https://0x0.st",
                 "ttl": "数十天（按体积）", "needs_key": False,
                 "note": "文档实测服务端已关闭上传（503 公告）→ 默认不启用"},
+    # 上游自托管文件站（R2 后端）：直链就在自家存储上，比免费图床稳；Key 复用「素材中转」页配的那把
+    "sudashui_files": {"label": "速搭水文件站（R2）", "endpoint": "https://files.sudashuiapi.com",
+                       "ttl": "签名直链，约 2 小时", "needs_key": False,
+                       "note": "上游自托管（后端 R2）；Key 在「素材中转 → 速搭水」里配，本模块复用它"},
+    "jiasu_media": {"label": "佳速素材 CDN", "endpoint": "https://ai.jiasuapi.com/v1/media/upload",
+                    "ttl": "长期", "needs_key": False,
+                    "note": "上游自托管 CDN；Key 复用「素材中转 → 佳速」里配的那把"},
 }
 
 DEFAULT_CHAIN = ["imgbb", "litterbox", "uguu"]
@@ -334,6 +341,14 @@ def upload(raw: bytes, mime: str, host: str, cfg: dict | None = None,
                        files={"fileToUpload": _file_entry(raw, mime, name)})
         elif host == "zero_x0":
             r = c.post(ep, files={"file": _file_entry(raw, mime, name)})
+        elif host in ("sudashui_files", "jiasu_media"):
+            # 上游自托管文件站（R2 / CDN）：发给 media 的站点上传器，Key 复用「素材中转」配置。
+            # 延迟导入：media 反过来 import imagehost，模块级导入会成环。
+            from . import media as _media
+            url = _media.upload_station(host, raw, mime, name)
+            if not url or not is_public_url(url):
+                raise UploadFailed(f"文件站 {host} 没返回可用直链")
+            return url
         else:
             raise UploadFailed(f"图床 {host} 未实现")
         if r.status_code >= 400:
