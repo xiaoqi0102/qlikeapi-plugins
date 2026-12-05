@@ -71,6 +71,21 @@ class LowSeek(Channel):
         "gpt-image-2.6-sunburst": "gpt-image-2.6-sunburst",
     }
 
+    def ref_policy(self, p: dict, body: dict, edit: bool) -> str:
+        """客户端给的就是公网 URL → 判定为 url 策略，relay 原样保留（不下载内联、不上传图床）。
+
+        其余情况一律 base64：由 relay 把 URL 在内存里下成 data URI，插件再解码成 multipart 文件。
+        options.ref_prefer="inline" 可强制走 base64（应急阀门）。
+        """
+        pref = str((p.get("options") or {}).get("ref_prefer") or "").lower()
+        if pref == "inline":
+            return "base64"
+        refs = utils.collect_refs(body)
+        url_mode = str((p.get("options") or {}).get("ref_url_mode") or "json").lower()
+        if refs and url_mode != "off" and all(str(r).startswith(("http://", "https://")) for r in refs):
+            return "url"
+        return "base64"
+
     def build(self, p: dict, body: dict, edit: bool) -> tuple[str, dict, dict]:
         refs = utils.collect_refs(body)
         fmt = _force_url_format(body)
@@ -90,6 +105,18 @@ class LowSeek(Channel):
             raise ValueError("改图必须带至少 1 张参考图（LowSeek 的 /v1/images/edits 不接受空图）")
         if len(refs) > MAX_REFS:
             raise ValueError(f"参考图最多 {MAX_REFS} 张（本次 {len(refs)} 张）")
+
+        # 客户端直接给公网 URL → 原样透传（images[].image_url），不下载、不转存、不上传。
+        # 少一跳 6MB 上传；options.ref_url_mode="off" 可强制走 multipart。
+        url_mode = str((p.get("options") or {}).get("ref_url_mode") or "json").lower()
+        if url_mode != "off" and all(str(r).startswith(("http://", "https://")) for r in refs):
+            up["images"] = [{"image_url": str(r)} for r in refs]
+            if fmt:
+                up["response_format"] = fmt
+            meta["removed"] = list(meta.get("removed") or []) + [
+                "参考图 → images[].image_url 直传（公网 URL 不下载、不转存）"]
+            return url, up, meta
+
         files = []
         for i, ref in enumerate(refs):
             dec = utils.to_raw_b64(ref)
