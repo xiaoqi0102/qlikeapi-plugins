@@ -77,6 +77,31 @@ curl -s http://127.0.0.1:18673/v1/images/edits \
   -F model=gpt-image-2 -F prompt='改成水彩风格' -F image=@cat.png
 ```
 
+### 异步生图任务（`async`，v3.22.0+）
+
+同步接口带 `"async": true`（或 `?async=1`、头 `X-QLike-Async: 1`）时改走任务面：
+
+| 步骤 | 方法 | 路径 |
+|---|---|---|
+| ① 提交 | POST | `/v1/images/generations`、`/v1/images/edits` → `202 {id, status:"queued"}` |
+| ② 轮询 | GET | `/v1/images/tasks/{id}` → `queued/running/completed/failed` + `result` |
+| ③ 取图 | GET | `/v1/images/tasks/{id}/content?index=N`（仅上游只回 b64 时需要，要带 Bearer） |
+| 可选 | DELETE | `/v1/images/tasks/{id}` |
+
+- **只对访问令牌（`kind=token`）开放**：内部主密钥（New API 用的那把）调异步会回 `400`。
+- 任务存在 `image_tasks` 表；单令牌同时 8 个进行中任务（超了 `429`），后台 6 路并发，结果保留 24h。
+- 失败只记在任务的 `error` 里（HTTP 仍是 `200`），不扣本站费用。
+- **完整调用文档**（字段表、状态机、curl/Python/Node/PHP 示例、错误码、FAQ、迁移对照）：
+  [`docs/async-image-api.md`](async-image-api.md)。
+
+```bash
+curl -s http://127.0.0.1:18673/v1/images/generations \
+  -H "Authorization: Bearer $QLIKEAPI_UP_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2","prompt":"一只戴墨镜的柯基","async":true}'
+# 202 {"id":"imgtask_…","status":"queued"}
+curl -s http://127.0.0.1:18673/v1/images/tasks/imgtask_… -H "Authorization: Bearer $QLIKEAPI_UP_TOKEN"
+```
+
 ### `GET /v1/models`
 
 列出所有「至少有一个可用渠道」的模型：

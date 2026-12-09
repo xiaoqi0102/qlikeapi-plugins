@@ -291,6 +291,7 @@ make test && make lint
 | [docs/CHANNEL-PLUGINS.md](docs/CHANNEL-PLUGINS.md) | 渠道插件契约与开发指南（含完整示例） |
 | [docs/PLUGIN-AUTHORING.md](docs/PLUGIN-AUTHORING.md) | **渠道插件编写说明**：可直接发给 AI 的完整契约（面板可一键复制） |
 | [docs/API.md](docs/API.md) | HTTP 接口手册（统一入口 / 控制台 API / 错误码） |
+| [docs/async-image-api.md](docs/async-image-api.md) | **异步生图调用文档**：提交→轮询→取图全流程、字段表、curl/Python/Node/PHP 示例、错误码与 FAQ |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | 全部环境变量、令牌、价格与余额取数配置 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Docker 部署、反代、接入 New API、备份升级回滚 |
 | [docs/SMART-ROUTING-PLAN.md](docs/SMART-ROUTING-PLAN.md) | 智能路由与负载/并发控制调研（New API / Sub2API）+ 整合规划 |
