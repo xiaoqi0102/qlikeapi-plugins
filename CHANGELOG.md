@@ -1,3 +1,24 @@
+## 2026-12-09 — v3.22.0：异步生图（图片任务面）
+
+同步生图一张要 25~250 秒（参考图越多越慢），公网入口在 EdgeOne 后面容易被回源超时打成 524，
+客户端也可能先 499。新增「提交即返回、轮询取结果」的异步面，路由链/熔断/计费/日志全部复用同步逻辑。
+
+- **接口**（只对 `img.qlike.top` 直连的访问令牌开放）：
+  - `POST /v1/images/generations|edits` + `async:true`（等价 `?async=1` / 头 `X-QLike-Async: 1`）→ `202 {id, status:"queued"}`；
+  - `GET /v1/images/tasks/{id}` → `queued|running|completed|failed` + `result`（OpenAI 形状的 data 数组）；
+  - `GET /v1/images/tasks/{id}/content?index=0` → 上游只回 b64 时取图字节（要带同一个 Bearer）；
+  - `DELETE /v1/images/tasks/{id}` → 主动删（另有 24h TTL 惰性清理，连落盘文件一起删）。
+- **为什么内部主密钥被拒**：New API 是同步转发 + 按次计费，收到 task_id 会错账，所以 `kind=internal`
+  调异步直接 400；同步链路完全不受影响（`async:false` 照旧同步出图，字段也不会传给上游）。
+- **实现**：
+  - `relay._handle_router` 拆出 `route_images(body, access, edit, task_id=None)`，后台线程拿不到 Request 也能复用整条链；
+  - 新模块 `app/imagetasks.py`：`image_tasks` 表（store.py 内置）、固定 N 个 daemon worker 消费队列、
+    任务归属令牌（别人查同一任务号一律 404）、单令牌 8 个进行中任务上限、b64 落盘 `data/task-images/`。
+- **配置**：`QLIKEAPI_ASYNC_WORKERS`（默认 6）、`QLIKEAPI_TASK_TTL`（默认 86400s）、
+  `QLIKEAPI_ASYNC_MAX_ACTIVE`（默认 8）、`QLIKEAPI_PUBLIC_BASE`（默认 `https://img.qlike.top`，用来拼 content 绝对地址）。
+- **验收**：`tests/test_image_tasks.py` 10 例（提交/轮询/失败透传/b64 落盘取图/令牌隔离/删除/同步不受影响/上限 429）；
+  `make check` 全绿；文档 `docs/api-docs.md` §4 总览 + §6.5 同步更新。
+
 ## 2026-12-04 — 新增外挂插件：LowSeek（`lowseek`）生图渠道
 
 > 只加插件与示例留档，**未改应用代码**，`app/main.py` 版本仍为 3.21.7。

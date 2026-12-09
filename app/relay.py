@@ -817,20 +817,31 @@ def _attempt_sequence(tiers: list[list[dict]]) -> list[tuple[dict, int]]:
     return seq[:MAX_ROUTE_ATTEMPTS]
 
 
-def _handle_router(request: Request, edit: bool):
-    """统一入口 /v1/images/...：按模型路由到各上游渠道实例。
+def _async_requested(request: Request, body: dict) -> bool:
+    """客户端是否要求异步生图（三种等价写法：body 里的 async / ?async=1 / X-QLike-Async 头）。"""
+    def _truthy(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
 
-    阶段 1 语义：优先级分档 → 同档内按权重分流（档内 retry 次重试）→ 档失败则降级到下一档；
-    每档进上游前过并发闸门（槽位/排队），某家排队超时先换下一家（降低单点依赖）；
-    路由决策通过 X-QLike-* 响应头回给客户端，可观测、可对账。
+    if _truthy(body.pop("async", False)):
+        return True
+    if _truthy(request.query_params.get("async", "")):
+        return True
+    return _truthy(request.headers.get("x-qlike-async", ""))
+
+
+def route_images(body: dict, access: dict | None, edit: bool, task_id: str | None = None):
+    """统一入口的核心：给定「已解析的请求体 + 调用方身份」，跑完整条路由链。
+
+    拆成独立函数是为了异步生图（imagetasks.py）能在后台线程里复用同一条链路 ——
+    后台线程拿不到 FastAPI 的 Request 对象，只带 body / access。
     """
-    access, deny = _authorize(request)
-    if deny:
-        return deny
-    body: dict = dict(getattr(request.state, "json_body", {}) or {})
-    body = _merge_files(body)
+    body = dict(body or {})
     model = (body.get("model") or "").strip()
     t0 = time.time()
+    token_name = (access or {}).get("name")
+    token_id = (access or {}).get("id")
     if not model:
         return JSONResponse({"error": {"message": "model is required（统一入口必须带模型名，路由层按它选上游）",
                                        "type": "invalid_request_error"}}, status_code=400)
@@ -838,7 +849,7 @@ def _handle_router(request: Request, edit: bool):
     if not chain:
         store.log_row("-", model, "/v1/images", 404, None, 0,
                       f"没有渠道支持模型 '{model}'", body, None, None, kind="client",
-                      token=(access or {}).get("name"), token_id=(access or {}).get("id"))
+                      token=token_name, token_id=token_id)
         return JSONResponse({"error": {"message": f"没有渠道实例支持模型 '{model}'（可在控制台「渠道实例」里配置模型映射）",
                                        "type": "invalid_request_error"}}, status_code=404)
 
@@ -870,6 +881,8 @@ def _handle_router(request: Request, edit: bool):
         if not isinstance(out, JSONResponse):
             snippet = {"chain": chain_names, "attempt": attempt, "degrade": tier_idx,
                        "queue_ms": queue_ms, "ok": p["key"]}
+            if task_id:
+                snippet["task"] = task_id
             if tried:
                 snippet["failed_over_from"] = tried
             if saturated:
@@ -879,6 +892,7 @@ def _handle_router(request: Request, edit: bool):
             store.log_row("-", model, "/v1/images", 200, None, int((time.time() - t0) * 1000),
                           None, body, info.get("up_body"), json.dumps(snippet, ensure_ascii=False),
                           kind="router", attempts=attempt, key_index=None,
+                          token=token_name, token_id=token_id,
                           up_url=info.get("up_url"), up_method=info.get("up_method"),
                           up_headers=info.get("up_headers"),
                           imagehost=info.get("imagehost_raw"))
@@ -919,8 +933,11 @@ def _handle_router(request: Request, edit: bool):
     store.log_row("-", model, "/v1/images", last[1] if last else 503, last[1] if last else None,
                   int((time.time() - t0) * 1000),
                   f"路由链全部失败：{last[2][:300] if last else ''}", body, None,
-                  json.dumps({"tried": tried, "chain": chain_names, "saturated": saturated},
-                             ensure_ascii=False), kind="router", attempts=attempt)
+                  json.dumps({"tried": tried, "chain": chain_names, "saturated": saturated,
+                              "task": task_id} if task_id else
+                             {"tried": tried, "chain": chain_names, "saturated": saturated},
+                             ensure_ascii=False), kind="router", attempts=attempt,
+                  token=token_name, token_id=token_id)
     resp = JSONResponse({"error": {"message": f"该模型的所有上游渠道都失败了（依次尝试：{', '.join(tried)}）；"
                                               f"最后一次：{last[2][:200] if last else ''}",
                                    "type": "upstream_error", "tried": tried}},
@@ -928,6 +945,27 @@ def _handle_router(request: Request, edit: bool):
     resp.headers["X-QLike-Chain"] = ",".join(chain_names)
     resp.headers["X-QLike-Attempt"] = str(attempt)
     return resp
+
+
+def _handle_router(request: Request, edit: bool):
+    """统一入口 /v1/images/...：按模型路由到各上游渠道实例。
+
+    阶段 1 语义：优先级分档 → 同档内按权重分流（档内 retry 次重试）→ 档失败则降级到下一档；
+    每档进上游前过并发闸门（槽位/排队），某家排队超时先换下一家（降低单点依赖）；
+    路由决策通过 X-QLike-* 响应头回给客户端，可观测、可对账。
+
+    带 async=true（或 X-QLike-Async: 1）时转异步任务面：立即返回 task_id，
+    后台线程跑同一条路由链，客户端轮询 GET /v1/images/tasks/{id} 取结果。
+    """
+    access, deny = _authorize(request)
+    if deny:
+        return deny
+    body: dict = dict(getattr(request.state, "json_body", {}) or {})
+    body = _merge_files(body)
+    if _async_requested(request, body):
+        from . import imagetasks  # 延迟导入：imagetasks 复用 route_images，避免循环依赖
+        return imagetasks.submit(body, access, edit)
+    return route_images(body, access, edit)
 
 
 # ------------------------------------------------------------------ 路由

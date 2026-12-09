@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS jobs (
     request_id TEXT PRIMARY KEY, provider TEXT, model TEXT, status TEXT,
     submit_at INTEGER, finish_at INTEGER, result TEXT, error TEXT
 );
+CREATE TABLE IF NOT EXISTS image_tasks (
+    id TEXT PRIMARY KEY,              -- imgtask_xxx：客户端轮询用的任务号
+    token_id INTEGER, token TEXT,     -- 归属令牌（查询时校验，别人的任务查不到）
+    model TEXT, provider TEXT, edit INTEGER DEFAULT 0,
+    status TEXT,                      -- queued|running|completed|failed
+    progress INTEGER,                 -- 粗粒度百分比（客户端显示用，非真实进度）
+    submit_at INTEGER, start_at INTEGER, finish_at INTEGER,
+    request_json TEXT,                -- 提交时的请求体（b64 已压缩成占位）
+    result TEXT,                      -- JSON：OpenAI 形状的 {"created":..,"data":[...]}
+    error TEXT,
+    files TEXT,                       -- JSON 数组：上游只回 b64 时落盘的本地文件路径
+    log_id INTEGER                    -- 对应 logs 行（排障用）
+);
 """
 
 MIGRATIONS = [
@@ -170,6 +183,7 @@ def init_db() -> None:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         c.execute("UPDATE logs SET kind='relay' WHERE kind IS NULL")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_token ON tokens(token)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_image_tasks_submit ON image_tasks(submit_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_logs_token ON logs(token_id)")
         # 存量明文密钥 → 密文（幂等：已加密的会原样返回）
         for tbl, col in (("providers", "api_key"), ("sites", "token")):

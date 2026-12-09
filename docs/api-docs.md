@@ -1,6 +1,6 @@
 # Qlike 中转站 API 接口说明
 
-> **版本**：v1.1　**更新日期**：2026-10-08　**适用网关**：New API v1.0.0-rc.41
+> **版本**：v1.2　**更新日期**：2026-12-09　**适用网关**：New API v1.0.0-rc.41
 > **本文档面向调用方**：一个 Base URL、一个密钥，即可调用文本、图片、视频三类能力，请求与返回全部为 **OpenAI 风格**。
 > **在线版**：`https://api.qlike.top/api-docs`　**Markdown 下载**：`https://api.qlike.top/api-docs.md?download=1`　（备用域名 `img.qlike.top` 同样可用）
 
@@ -100,6 +100,9 @@ print(r.choices[0].message.content)
 | 下载成片 | GET | `/v1/videos/{task_id}/content` | **必须带 `Authorization` 头** | 返回 mp4 字节流 |
 | 视频兼容面 | POST | `/v1/video/generations` | `Bearer` | 老客户端兼容路径，等价 `/v1/videos` |
 | 素材上传中转 | POST | `/v1/files` | `Bearer` | 图片 / 视频 / 音频 → 公网直链（见 §8） |
+| 异步生图提交 | POST | `/v1/images/generations`、`/v1/images/edits` | `Bearer` | 仅 `img.qlike.top` 直连令牌：body 加 `async:true` 立即返任务号（见 §6.5） |
+| 异步生图查询 | GET | `/v1/images/tasks/{id}` | `Bearer` | 轮询状态 / 取结果 |
+| 异步生图取图 | GET | `/v1/images/tasks/{id}/content?index=0` | **必须带 `Authorization` 头** | 上游只回 b64 时取图字节 |
 
 ---
 
@@ -258,6 +261,59 @@ curl https://api.qlike.top/v1/images/edits \
 > - 返回 `data[].url` 或 `data[].b64_json`（取决于模型与 `response_format`）；
 > - URL 为临时直链，**请转存到自己的存储**；
 > - 依赖 URL 的客户端请优先选支持回链的模型；个别模型固定回 `b64_json` 且不认 `response_format`，接入前先用小样验证一次。
+
+### 6.5 异步生图（可选，仅 `img.qlike.top` 直连令牌）
+
+同步调用一张图要等 25~250 秒（参考图越多越慢），客户端超时阈值低时容易被自己掐断。
+不想等就改异步：提交立刻拿任务号，稍后轮询取图。
+
+> ⚠ **只对 `img.qlike.top` 的图片站令牌开放**（图片控制台「令牌」页签发）。
+> `api.qlike.top`（New API）是同步转发 + 按次扣费，收到任务号会错账，所以那条链路仍走同步；
+> 用内部主密钥调异步会直接返回 `400`。
+
+| 步骤 | 方法 | 路径 | 说明 |
+|---|---|---|---|
+| ① 提交 | POST | `/v1/images/generations` 或 `/v1/images/edits` | body 加 `"async": true`（等价：`?async=1` 或请求头 `X-QLike-Async: 1`） |
+| ② 轮询 | GET | `/v1/images/tasks/{id}` | 每 5~10 秒一次，直到 `completed` / `failed` |
+| ③ 取图 | GET | `/v1/images/tasks/{id}/content?index=0` | **仅**上游只回 b64 时需要；要带同一个 `Authorization` 头 |
+| 可选 | DELETE | `/v1/images/tasks/{id}` | 主动删任务（不删也会按 24 小时 TTL 自动清） |
+
+```bash
+# ① 提交（其余字段与 §6.1 / §6.2 完全一样，只是多了 async）
+curl -s https://img.qlike.top/v1/images/generations \
+  -H "Authorization: Bearer ***" -H "Content-Type: application/json" \
+  -d '{"model":"gpt-image-2","prompt":"极简咖啡杯产品图，白底柔和侧光","size":"1024x1024","async":true}'
+# → 202 {"id":"imgtask_ab12…","status":"queued","progress":0,"poll_url":"/v1/images/tasks/imgtask_ab12…"}
+
+# ② 轮询
+curl -s https://img.qlike.top/v1/images/tasks/imgtask_ab12… -H "Authorization: Bearer ***"
+
+# ③ 上游只回 b64 时取图（result.data[].url 已经指向这个地址）
+curl -s -o out.png "https://img.qlike.top/v1/images/tasks/imgtask_ab12…/content?index=0" \
+  -H "Authorization: Bearer ***"
+```
+
+任务对象：
+
+```json
+{
+  "id": "imgtask_ab12…", "object": "image.task",
+  "status": "completed",              // queued | running | completed | failed
+  "progress": 100,                   // 粗粒度（0/25/100），仅供客户端显示，不是真实进度
+  "model": "gpt-image-2", "provider": "…", "edit": false,
+  "created_at": 1765300000, "completed_at": 1765300042, "elapsed_ms": 42000,
+  "result": { "created": 1765300042, "data": [{"url": "https://…/1.png"}] },
+  "error": null                       // 失败时是上游原文（如 "bad prompt"）
+}
+```
+
+- `result.data` 与同步接口一模一样：上游给 URL 就是 `url`，上游只给 b64 时网关落盘并换成
+  `…/v1/images/tasks/{id}/content?index=0`（带 `mime_type` / `bytes`），不会把几 MB 的 base64 塞进响应。
+- **任务归属令牌**：用别的令牌查同一个任务号一律 `404`（不泄露存在性）。
+- 限制：单个令牌同时最多 **8 个**进行中的任务（超了 `429`，等前面完成再提交）；后台默认 **6 路并发**。
+- 结果保留 **24 小时**（`QLIKEAPI_TASK_TTL` 可调），过期后任务与 b64 落盘文件一起清掉。
+- 排障：控制台「日志」里提交时有一行 `kind=client`、路径 `/v1/images/async`（带任务号），
+  结果行是正常的 `kind=router`，其 `response_snippet` 里带同一个 `task` 字段。
 
 ---
 
@@ -649,3 +705,4 @@ curl "https://api.qlike.top/v1/files?target=sudashui" \
 |---|---|---|
 | 2026-10-08 | v1.0 | 首版：文本 / 图片 / 视频三线接口、35 个在线模型、能力矩阵与素材规则 |
 | 2026-10-08 | v1.1 | 新增 §8 素材上传中转（`POST /v1/files`，图片/视频/音频 → 公网直链）；新增在线文档与 Markdown 下载 |
+| 2026-12-09 | v1.2 | 新增 §6.5 异步生图：`async:true` 提交返任务号 → `GET /v1/images/tasks/{id}` 轮询 → `content` 取 b64 图；仅对 `img.qlike.top` 直连令牌开放 |

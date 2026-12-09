@@ -1,0 +1,345 @@
+"""imagetasks.py —— 异步生图任务面（提交即返回 task_id，再轮询取结果）。
+
+为什么需要：单张生图实测 25~250 秒（参考图越多越慢），公网入口在 EdgeOne 后面
+回源约 15 秒就超时会打成 524 —— 同步等图在多参考图场景基本必挂。
+这里给「直连本网关的访问令牌」提供异步三段式：
+
+    POST /v1/images/generations|edits   body 带 async=true（或 ?async=1 / X-QLike-Async: 1）
+                                        → 202 {"id": "imgtask_x", "status": "queued"}
+    GET  /v1/images/tasks/{id}          → 状态 / 结果（OpenAI 形状的 data 数组）
+    GET  /v1/images/tasks/{id}/content?index=0
+                                        → 上游只回 b64 时取图字节（要带同一个 Bearer）
+    DELETE /v1/images/tasks/{id}        → 客户端主动删（不删也会按 TTL 自动清）
+
+执行复用 relay.route_images()，路由链、熔断、计费记账、日志全部与同步调用一致；
+任务归属令牌，别人的任务号查不到（一律 404，不泄露存在性）。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import queue
+import secrets
+import threading
+import time
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+from . import store, utils
+
+router = APIRouter()
+
+ASYNC_WORKERS = max(1, int(os.getenv("QLIKEAPI_ASYNC_WORKERS", "6") or 6))       # 后台并发生图线程数
+TASK_TTL = max(60, int(os.getenv("QLIKEAPI_TASK_TTL", "86400") or 86400))       # 任务/图片保留秒数
+MAX_ACTIVE = max(1, int(os.getenv("QLIKEAPI_ASYNC_MAX_ACTIVE", "8") or 8))      # 单个令牌同时挂着的任务上限
+PUBLIC_BASE = (os.getenv("QLIKEAPI_PUBLIC_BASE", "https://img.qlike.top") or "").rstrip("/")
+
+def _img_dir() -> str:
+    """落盘目录跟数据库同卷（测试里 store.DB_PATH 被 monkeypatch 也能跟着走）。"""
+    return os.path.join(os.path.dirname(store.DB_PATH), "task-images")
+_Q: queue.Queue[tuple] = queue.Queue()
+_STARTED = False
+_START_LOCK = threading.Lock()
+_last_clean = 0.0
+
+_STATUS_TEXT = {"queued": 0, "running": 25, "completed": 100, "failed": 100}
+
+
+# ------------------------------------------------------------------ 后台执行
+
+def _ensure_workers() -> None:
+    global _STARTED
+    with _START_LOCK:
+        if _STARTED:
+            return
+        for i in range(ASYNC_WORKERS):
+            t = threading.Thread(target=_loop, name=f"imagetask-{i}", daemon=True)
+            t.start()
+        _STARTED = True
+
+
+def _loop() -> None:
+    while True:
+        tid, body, access, edit = _Q.get()
+        try:
+            _run(tid, body, access, edit)
+        except Exception as e:                       # noqa: BLE001 —— 后台线程绝不能静默死掉
+            _update(tid, status="failed", progress=100, finish_at=int(time.time()),
+                    error=f"内部错误：{e!r}")
+        finally:
+            _Q.task_done()
+
+
+def _update(tid: str, **fields: Any) -> None:
+    keys = ", ".join(f"{k}=?" for k in fields)
+    store.execute(f"UPDATE image_tasks SET {keys} WHERE id=?", tuple(fields.values()) + (tid,))
+
+
+def _run(tid: str, body: dict, access: dict | None, edit: bool) -> None:
+    """后台跑完整条路由链，把结果落成 completed / failed。"""
+    from . import relay  # 延迟导入：relay 的异步分叉要 import 本模块
+
+    _update(tid, status="running", start_at=int(time.time()), progress=25)
+    resp = relay.route_images(body, access, edit, task_id=tid)
+    try:
+        payload = json.loads(bytes(resp.body).decode() or "{}")
+    except Exception:                                  # noqa: BLE001
+        payload = {}
+    provider = resp.headers.get("X-QLike-Provider") or ""
+    now = int(time.time())
+
+    if resp.status_code >= 400 or not isinstance(payload.get("data"), list) or not payload.get("data"):
+        msg = ""
+        err = payload.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "")
+        elif err:
+            msg = str(err)
+        if not msg:
+            msg = f"上游/网关返回 {resp.status_code}，响应里没有图片"
+        _update(tid, status="failed", progress=100, finish_at=now, provider=provider,
+                error=msg[:600])
+        print(f"[imagetask] {tid} failed: {msg[:200]}", flush=True)
+        return
+
+    data, files = _persist_b64(tid, payload.get("data") or [])
+    payload["data"] = data
+    _update(tid, status="completed", progress=100, finish_at=now, provider=provider,
+            result=json.dumps(payload, ensure_ascii=False)[:200000],
+            files=json.dumps(files, ensure_ascii=False) if files else None, error=None)
+    print(f"[imagetask] {tid} completed in {now - int(_submitted_at(tid) or now)}s "
+          f"via {provider or '?'}", flush=True)
+
+
+def _submitted_at(tid: str) -> int | None:
+    row = store.one("SELECT submit_at FROM image_tasks WHERE id=?", (tid,))
+    return (row or {}).get("submit_at")
+
+
+def _sniff(raw: bytes) -> tuple[str, str]:
+    if raw[:8].startswith(b"\x89PNG"):
+        return ".png", "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    return ".png", "image/png"
+
+
+def _persist_b64(tid: str, data: list[dict]) -> tuple[list[dict], list[str]]:
+    """上游只回 b64_json 时落盘，结果里换成可取图的 URL（免得几 MB JSON 塞在 SQLite 里）。"""
+    out: list[dict] = []
+    files: list[str] = []
+    d = _img_dir()
+    os.makedirs(d, exist_ok=True)
+    for i, item in enumerate(data):
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        b64 = item.get("b64_json")
+        if not b64:
+            out.append(item)
+            continue
+        try:
+            raw = base64.b64decode(str(b64))
+        except Exception:                              # noqa: BLE001 —— 解不开就原样返回，客户端自己解
+            out.append(item)
+            continue
+        ext, mime = _sniff(raw)
+        path = os.path.join(d, f"{tid}-{i}{ext}")
+        with open(path, "wb") as f:
+            f.write(raw)
+        files.append(path)
+        clone = {k: v for k, v in item.items() if k != "b64_json"}
+        clone["url"] = f"{PUBLIC_BASE}/v1/images/tasks/{tid}/content?index={i}"
+        clone["mime_type"] = mime
+        clone["bytes"] = len(raw)
+        out.append(clone)
+    return out, files
+
+
+# ------------------------------------------------------------------ 生命周期
+
+def _cleanup(force: bool = False) -> None:
+    """惰性清理：完成任务超过 TTL 就删行 + 删落盘文件（最多每 5 分钟跑一次）。"""
+    global _last_clean
+    now = time.time()
+    if not force and now - _last_clean < 300:
+        return
+    _last_clean = now
+    cutoff = int(now - TASK_TTL)
+    for r in store.rows("SELECT id, files FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?",
+                        (cutoff,)):
+        for p in _safe_json(r.get("files")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    store.execute("DELETE FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?", (cutoff,))
+
+
+def _safe_json(raw) -> list:
+    try:
+        v = json.loads(raw) if raw else []
+        return v if isinstance(v, list) else []
+    except Exception:                                  # noqa: BLE001
+        return []
+
+
+# ------------------------------------------------------------------ 提交
+
+def submit(body: dict, access: dict | None, edit: bool):
+    """创建任务并立即返回；真正的生图在后台线程里跑。"""
+    from . import relay
+
+    kind = (access or {}).get("kind")
+    if kind != "token":
+        # New API 走内部主密钥且是「同步转发 + 按次计费」，收到 task_id 会当失败/错账，
+        # 所以异步只对「直连本网关、用访问令牌」的客户端开放。
+        return JSONResponse({"error": {"message": "异步生图仅支持用本服务签发的访问令牌调用（Bearer sk-...）；"
+                                                "内部主密钥/控制台会话请走同步接口",
+                                       "type": "invalid_request_error"}}, status_code=400)
+
+    model = (body.get("model") or "").strip()
+    if not model:
+        return JSONResponse({"error": {"message": "model is required", "type": "invalid_request_error"}},
+                            status_code=400)
+    if not relay.resolve_chain(model):
+        return JSONResponse({"error": {"message": f"没有渠道实例支持模型 '{model}'",
+                                       "type": "invalid_request_error"}}, status_code=404)
+
+    tid = "imgtask_" + secrets.token_hex(10)
+    tk_id = (access or {}).get("id")
+    active = store.one("SELECT COUNT(*) n FROM image_tasks WHERE token_id IS ? "
+                       "AND status IN ('queued','running')", (tk_id,)) or {}
+    if (active.get("n") or 0) >= MAX_ACTIVE:
+        return JSONResponse({"error": {"message": f"该令牌同时进行的生图任务已达上限（{MAX_ACTIVE}），"
+                                                "等前面的任务完成再提交",
+                                       "type": "rate_limit_error"}}, status_code=429)
+
+    _cleanup()
+    now = int(time.time())
+    store.execute(
+        "INSERT INTO image_tasks(id, token_id, token, model, edit, status, progress, submit_at, request_json)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (tid, tk_id, (access or {}).get("name"), model, 1 if edit else 0, "queued", 0, now,
+         json.dumps(utils.compact_b64(body), ensure_ascii=False)[:8000]))
+    store.log_row("-", model, "/v1/images/async", 202, None, 0, None, body, None,
+                  json.dumps({"task": tid, "queued": True, "edit": bool(edit)}, ensure_ascii=False),
+                  kind="client", token=(access or {}).get("name"), token_id=tk_id)
+    _ensure_workers()
+    _Q.put((tid, dict(body), access, edit))
+
+    resp = JSONResponse({"id": tid, "object": "image.task", "status": "queued", "progress": 0,
+                         "model": model, "edit": bool(edit), "created_at": now,
+                         "poll_url": f"/v1/images/tasks/{tid}"}, status_code=202)
+    resp.headers["Location"] = f"/v1/images/tasks/{tid}"
+    resp.headers["X-QLike-Task"] = tid
+    return resp
+
+
+# ------------------------------------------------------------------ 查询
+
+def _visible(tid: str, access: dict | None) -> dict | None:
+    row = store.one("SELECT * FROM image_tasks WHERE id=?", (tid,))
+    if not row:
+        return None
+    if (access or {}).get("kind") == "token":
+        if row.get("token_id") != (access or {}).get("id"):
+            return None                              # 别人的任务：一律 404，别泄露存在性
+    return row
+
+
+def _view(row: dict) -> dict:
+    status = row.get("status") or ""
+    submit_at = row.get("submit_at") or 0
+    finish_at = row.get("finish_at")
+    end = finish_at or int(time.time())
+    return {
+        "id": row["id"],
+        "object": "image.task",
+        "status": status,
+        "progress": row.get("progress") if row.get("progress") is not None else _STATUS_TEXT.get(status, 0),
+        "model": row.get("model"),
+        "provider": row.get("provider") or None,
+        "edit": bool(row.get("edit")),
+        "created_at": submit_at,
+        "completed_at": finish_at,
+        "elapsed_ms": int(max(0, end - submit_at) * 1000),
+        "result": (json.loads(row.get("result") or "null") if status == "completed" else None),
+        "error": row.get("error"),
+    }
+
+
+@router.get("/images/tasks/{task_id}")
+def get_task(task_id: str, request: Request):
+    from . import relay
+
+    access, deny = relay._authorize(request)
+    if deny:
+        return deny
+    row = _visible(task_id, access)
+    if not row:
+        return JSONResponse({"error": {"message": f"任务不存在或不属于当前令牌：{task_id}",
+                                       "type": "invalid_request_error"}}, status_code=404)
+    _cleanup()
+    return _view(row)
+
+
+@router.get("/images/tasks/{task_id}/content")
+def get_content(task_id: str, request: Request, index: int = 0):
+    from . import relay
+
+    access, deny = relay._authorize(request)
+    if deny:
+        return deny
+    row = _visible(task_id, access)
+    if not row:
+        return JSONResponse({"error": {"message": f"任务不存在或不属于当前令牌：{task_id}",
+                                       "type": "invalid_request_error"}}, status_code=404)
+    files = _safe_json(row.get("files"))
+    if not files:
+        payload = {}
+        try:
+            payload = json.loads(row.get("result") or "{}") or {}
+        except Exception:                              # noqa: BLE001
+            payload = {}
+        urls = [d.get("url") for d in (payload.get("data") or [])
+                if isinstance(d, dict) and d.get("url")]
+        return JSONResponse({"error": {"message": "该任务的图是上游直链，直接用 result.data[].url 下载，"
+                                                "不需要走 content 端点" if urls else
+                                                "该任务没有落盘图片（上游只回了 URL 或任务已清理）",
+                                       "type": "invalid_request_error", "urls": urls}}, status_code=404)
+    if index < 0 or index >= len(files):
+        return JSONResponse({"error": {"message": f"该任务只有 {len(files)} 张落盘图片，没有第 {index} 张",
+                                       "type": "invalid_request_error"}}, status_code=404)
+    path = files[index]
+    if not os.path.exists(path):
+        return JSONResponse({"error": {"message": "图片文件已过期（任务按 TTL 自动清理）",
+                                       "type": "invalid_request_error"}}, status_code=404)
+    ext = os.path.splitext(path)[1].lower()
+    mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
+    return FileResponse(path, media_type=mime)
+
+
+@router.delete("/images/tasks/{task_id}")
+def delete_task(task_id: str, request: Request):
+    from . import relay
+
+    access, deny = relay._authorize(request)
+    if deny:
+        return deny
+    row = _visible(task_id, access)
+    if not row:
+        return JSONResponse({"error": {"message": f"任务不存在或不属于当前令牌：{task_id}",
+                                       "type": "invalid_request_error"}}, status_code=404)
+    for p in _safe_json(row.get("files")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    store.execute("DELETE FROM image_tasks WHERE id=?", (task_id,))
+    return {"ok": True, "id": task_id}
