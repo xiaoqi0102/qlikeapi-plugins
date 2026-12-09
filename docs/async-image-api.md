@@ -2,7 +2,7 @@
 
 > **适用服务**：Qlike 图片网关（`https://img.qlike.top`）
 > **适用版本**：qlikeapi-plugins **v3.22.0** 及以上
-> **文档版本**：v1.3 · 2026-12-09
+> **文档版本**：v1.4 · 2026-12-09
 > **面向对象**：需要调图的后端 / 客户端开发者
 
 ---
@@ -348,7 +348,8 @@ v3.23.0 起，**`url` 默认就是网关的签名直链**（上游原链保留�
 ### 7.3 URL 会过期，请立刻转存
 
 - 上游图链是**临时直链**（不同渠道有效期从几小时到一天不等），过期即 403/404；
-- 任务记录保留 **24 小时**，之后连任务行和落盘文件一起清；
+- 任务记录保留 **24 小时**，之后连任务行和落盘图片一起自动清；清理由**每 10 分钟一次的定时器**执行
+  （`QLIKEAPI_CLEAN_INTERVAL`），客户端不发请求也会清，另在提交/查询时顺手再清一次；
 - **生产建议**：拿到 `result` 后立刻下载并转存到自己的对象存储 / OSS，别把网关 URL 当长期地址。
 
 ---
@@ -387,7 +388,8 @@ v3.23.0 起，**`url` 默认就是网关的签名直链**（上游原链保留�
 {"ok": true, "id": "imgtask_d233…"}
 ```
 
-删除会同时删掉落盘文件。不删也会在 24 小时后自动清理（服务端惰性清理，不保证精确到秒）。
+删除会同时删掉落盘文件。不删也会在 24 小时后**自动清理**：后台每 10 分钟跑一次定时清理（`QLIKEAPI_CLEAN_INTERVAL`），
+空闲时段同样生效，不依赖客户端再发请求。
 
 ---
 
@@ -579,7 +581,8 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 |---|---|---|---|
 | 单令牌同时进行中的任务 | **8** | 超了提交直接 `429` | `QLIKEAPI_ASYNC_MAX_ACTIVE` |
 | 后台并发生图线程 | **6** | 队列里的任务按顺序占用线程 | `QLIKEAPI_ASYNC_WORKERS` |
-| 任务 / 结果保留 | **24 小时** | 到期任务行 + 落盘文件一起清 | `QLIKEAPI_TASK_TTL` |
+| 任务 / 结果保留 | **24 小时** | 到期任务行 + 落盘图片一起清 | `QLIKEAPI_TASK_TTL` |
+| 清理定时器 | 每 **10 分钟** | 空闲时也清；不靠「下次请求顺手清」 | `QLIKEAPI_CLEAN_INTERVAL` |
 | 渠道级并发闸门 | 按渠道 `max_concurrency` | 渠道满时换下一档渠道，而不是傻等 | 渠道 `options` |
 | 取图镜像 | 开（`add`） | 任务完成时把上游图下载到本机，给签名直链 | `QLIKEAPI_IMAGE_MIRROR`（off 关闭） |
 | 单张镜像上限 | 60 MB | 超过就不镜像（只留实时转发） | `QLIKEAPI_MIRROR_MAX_MB` |
@@ -676,14 +679,15 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 - 计费：走 `invoke_provider()` 的成功分支，与同步同口径（按次，`model_prices` 阶梯价同样生效）
 - 日志：提交换行 `kind=client`、`public_path=/v1/images/async`、`http_status=202`，`response_snippet` 里带 `{"task": "imgtask_..."}`；
   结果行是正常 `kind=relay` + `kind=router`，router 行的 snippet 里同样带 `task` 字段可串联
-- 相关环境变量：`QLIKEAPI_ASYNC_WORKERS`、`QLIKEAPI_TASK_TTL`、`QLIKEAPI_ASYNC_MAX_ACTIVE`、
+- 相关环境变量：`QLIKEAPI_ASYNC_WORKERS`、`QLIKEAPI_TASK_TTL`、`QLIKEAPI_CLEAN_INTERVAL`、`QLIKEAPI_ASYNC_MAX_ACTIVE`、
   `QLIKEAPI_PUBLIC_BASE`（拼 `content` 绝对地址，默认 `https://img.qlike.top`）
 - 版本：`GET /healthz` 返回 `version`，异步面需 ≥ `3.22.0`
 
 ---
 
-*文档版本 v1.3 · 2026-12-09 · 对应 qlikeapi-plugins v3.23.0*
+*文档版本 v1.4 · 2026-12-09 · 对应 qlikeapi-plugins v3.23.1*
 
 > v1.1：补充「参考图 URL 由网关自己抓取」的实测口径与失败边界（§5.3）。
 > v1.2：补上游无外网出口的实测证据（lowseek 自拉 URL 必失败，curl 7）。
 > v1.3：新增「图链镜像 + 签名直链」：`url` 默认指向网关（EdgeOne），上游图床慢速不再影响下载（§7.4）。
+> v1.4：清理改为「10 分钟定时器 + 请求时顺手清」双保险，空闲时段也会自动删过期图片。

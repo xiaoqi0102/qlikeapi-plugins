@@ -44,6 +44,8 @@ PUBLIC_BASE = (os.getenv("QLIKEAPI_PUBLIC_BASE", "https://img.qlike.top") or "")
 MIRROR_MODE = (os.getenv("QLIKEAPI_IMAGE_MIRROR", "add") or "add").strip().lower()
 MIRROR_MAX_MB = max(1, int(os.getenv("QLIKEAPI_MIRROR_MAX_MB", "60") or 60))
 LINK_TTL = max(300, int(os.getenv("QLIKEAPI_TASK_LINK_TTL", "86400") or 86400))
+# 过期清理的定时器间隔（离线也要清，不能只靠「下次请求时顺手清」）
+CLEAN_INTERVAL = max(60, int(os.getenv("QLIKEAPI_CLEAN_INTERVAL", "600") or 600))
 # url 字段指向哪：gateway（默认，客户端不改代码就能走 EdgeOne 加速）/ origin（保留上游原链）
 URL_MODE = (os.getenv("QLIKEAPI_IMAGE_URL_MODE", "gateway") or "gateway").strip().lower()
 
@@ -56,6 +58,8 @@ def _img_dir() -> str:
 _Q: queue.Queue[tuple] = queue.Queue()
 _STARTED = False
 _START_LOCK = threading.Lock()
+_CLEANER_STARTED = False
+_CLEANER_LOCK = threading.Lock()
 _last_clean = 0.0
 
 _STATUS_TEXT = {"queued": 0, "running": 25, "completed": 100, "failed": 100}
@@ -72,6 +76,7 @@ def _ensure_workers() -> None:
             t = threading.Thread(target=_loop, name=f"imagetask-{i}", daemon=True)
             t.start()
         _STARTED = True
+    start_cleaner()                                   # 清理线程独立启动（服务一启动就跑）
 
 
 def _loop() -> None:
@@ -84,6 +89,26 @@ def _loop() -> None:
                     error=f"内部错误：{e!r}")
         finally:
             _Q.task_done()
+
+
+def start_cleaner() -> None:
+    """挂定时清理线程：服务启动即生效，不依赖「有人提交过任务」。"""
+    global _CLEANER_STARTED
+    with _CLEANER_LOCK:
+        if _CLEANER_STARTED:
+            return
+        threading.Thread(target=_cleaner_loop, name="imagetask-cleaner", daemon=True).start()
+        _CLEANER_STARTED = True
+
+
+def _cleaner_loop() -> None:
+    """定时清理过期任务与图片：空闲（客户端不再提交）时也照样清，不靠流量触发。"""
+    while True:
+        time.sleep(CLEAN_INTERVAL)
+        try:
+            _cleanup(force=True)
+        except Exception as e:                       # noqa: BLE001 —— 清理线程不能死
+            print(f"[imagetask] cleanup failed: {e!r}", flush=True)
 
 
 def _update(tid: str, **fields: Any) -> None:

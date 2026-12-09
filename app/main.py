@@ -34,12 +34,18 @@ from . import admin, channels, imagetasks, media, relay, store
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
 
-app = FastAPI(title="qlikeapi-plugins", version = "3.23.0")
+app = FastAPI(title="qlikeapi-plugins", version = "3.23.1")
 app.include_router(relay.router, prefix="/up", tags=["upstream"])
 app.include_router(relay.router_v1, prefix="/v1", tags=["router"])   # 统一入口：New API 只挂这一个渠道
 app.include_router(media.router, prefix="/v1", tags=["media"])       # 素材上传中转：base64/文件 → 公网直链
 app.include_router(imagetasks.router, prefix="/v1", tags=["imagetasks"])  # 异步生图：提交返 task_id + 轮询/取图
 app.include_router(admin.router, tags=["admin"])
+
+
+@app.on_event("startup")
+def _start_image_task_cleaner():
+    """异步生图的过期清理定时器：进程一起来就挂上（空闲时段也清磁盘）。"""
+    imagetasks.start_cleaner()
 
 
 @app.middleware("http")

@@ -270,3 +270,19 @@ def test_cleanup_deletes_expired_task_and_files(db, tmp_path, monkeypatch):
     imagetasks._cleanup(force=True)
     assert store.one("SELECT id FROM image_tasks WHERE id='imgtask_old'") is None
     assert not p.exists()
+
+
+def test_cleaner_thread_runs_without_traffic(monkeypatch, db):
+    """定时清理线程要真的起起来：空闲时也清过期任务，不靠「下次请求顺手清」。"""
+    import threading
+
+    from app import imagetasks
+
+    monkeypatch.setattr(imagetasks, "_STARTED", False)
+    monkeypatch.setattr(imagetasks, "_CLEANER_STARTED", False)
+    monkeypatch.setattr(imagetasks, "CLEAN_INTERVAL", 3600)
+    imagetasks.start_cleaner()                        # 不提交任务，清理线程也要在
+    imagetasks._ensure_workers()
+    names = {t.name for t in threading.enumerate()}
+    assert "imagetask-cleaner" in names
+    assert any(n.startswith("imagetask-") and n != "imagetask-cleaner" for n in names)
