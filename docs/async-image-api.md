@@ -2,7 +2,7 @@
 
 > **适用服务**：Qlike 图片网关（`https://img.qlike.top`）
 > **适用版本**：qlikeapi-plugins **v3.22.0** 及以上
-> **文档版本**：v1.0 · 2026-12-09
+> **文档版本**：v1.1 · 2026-12-09
 > **面向对象**：需要调图的后端 / 客户端开发者
 
 ---
@@ -168,6 +168,13 @@ curl -s https://img.qlike.top/v1/images/edits \
     "async": true
   }'
 ```
+
+> **参考图 URL 谁来下载？** 网关自己下载并内联，**不会把图床地址丢给上游**（上游多半也没有外网出口）。
+> 实测：一张 768×768 的 JPEG（78 KB）公网 URL → 异步 edits 30 秒出图 1254×1254，日志里记
+> `imagehost: [{"mode":"inline","from":"<你的URL>","bytes":78551}]`。
+> 反过来，只认 URL 的渠道，gateway 会自动把 base64/文件上传图床换成直链，客户端不用管。
+> URL 抓不到（403/404/防盗链/超时）任务会 `failed`，`error` 写「参考图转换失败（URL → base64）」——
+> 所以 URL 必须**公网可匿名访问**；私有图床先用 `POST /v1/files` 换成上游自托管直链（约 2 小时有效）。
 
 **B. multipart（本地文件直传）** —— 参考图不用先传图床：
 
@@ -634,4 +641,6 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 
 ---
 
-*文档版本 v1.0 · 2026-12-09 · 对应 qlikeapi-plugins v3.22.0*
+*文档版本 v1.1 · 2026-12-09 · 对应 qlikeapi-plugins v3.22.0*
+
+> v1.1：补充「参考图 URL 由网关自己抓取」的实测口径与失败边界（§5.3）。
