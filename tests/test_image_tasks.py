@@ -4,12 +4,22 @@ from __future__ import annotations
 import time
 
 import pytest
+from fastapi.responses import JSONResponse
 
 from app import store
 
 MASTER = {"x-qlikeapi-token": "unit-test-master-token"}
 PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAF"
            "BQIAX8jx0gAAAABJRU5ErkJggg==")
+
+
+@pytest.fixture(autouse=True)
+def no_real_mirror(monkeypatch):
+    """默认禁止真实镜像下载（零网络）：需要镜像的用例自己再 monkeypatch 覆盖 _fetch_image。"""
+    from app import imagetasks
+
+    monkeypatch.setattr(imagetasks, "_fetch_image",
+                        lambda tid, i, url: (_ for _ in ()).throw(RuntimeError("no network in tests")))
 
 
 @pytest.fixture()
@@ -71,7 +81,7 @@ def test_async_submit_then_complete(client, token, make_provider, fake_upstream)
     assert poll.status_code == 200
     d = poll.json()
     assert d["status"] == "completed" and d["progress"] == 100
-    assert d["result"]["data"][0]["url"] == "https://k.example.com/1.png"
+    assert d["result"]["data"][0]["url_origin"] == "https://k.example.com/1.png"
     assert d["elapsed_ms"] >= 0 and d["completed_at"]
 
 
@@ -112,7 +122,9 @@ def test_async_b64_result_is_persisted_and_served(client, token, make_provider, 
 
     d = client.get(f"/v1/images/tasks/{tid}", headers=_hdr(token)).json()
     item = d["result"]["data"][0]
-    assert "b64_json" not in item and item["url"].endswith(f"/v1/images/tasks/{tid}/content?index=0")
+    assert "b64_json" not in item
+    assert f"/v1/images/tasks/{tid}/content?index=0" in item["url"]
+    assert "sig=" in item["url"]          # 签名直链：下载不用带 Bearer
 
     c = client.get(f"/v1/images/tasks/{tid}/content?index=0", headers=_hdr(token))
     assert c.status_code == 200 and c.headers["content-type"].startswith("image/")
@@ -172,17 +184,77 @@ def test_async_active_limit_per_token(client, token, make_provider, monkeypatch)
     assert r.status_code == 429
 
 
-def test_content_hints_url_when_upstream_returns_url(client, token, make_provider, fake_upstream):
-    """上游给的是 url → content 端点不开空炮，直接把 url 回给客户端。"""
+PNG_RAW = b"\x89PNG\r\n\x1a\n" + b"0" * 128
+
+
+def _fake_fetch(tmp_dir):
+    """替身：镜像下载不打真网络，直接写一张小 PNG 到本地。"""
+    def _fetch(tid, index, url):
+        p = tmp_dir / f"{tid}-{index}.png"
+        p.write_bytes(PNG_RAW)
+        return str(p), len(PNG_RAW), "image/png"
+    return _fetch
+
+
+def test_async_url_result_is_mirrored_and_served_without_bearer(
+        client, token, make_provider, fake_upstream, tmp_path, monkeypatch):
+    """上游给 url → 网关镜像到本机，结果给签名直链，客户端不带 Bearer 也能下（走 EdgeOne）。"""
+    from app import imagetasks
+
     make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
     fake_upstream(200, {"data": [{"url": "https://k.example.com/6.png"}]}, '{"data":[]}')
+    monkeypatch.setattr(imagetasks, "_fetch_image", _fake_fetch(tmp_path))
+
     r = client.post("/v1/images/generations",
                     json={"model": "gpt-image-2", "prompt": "x", "async": True}, headers=_hdr(token))
     tid = r.json()["id"]
-    _wait(tid)
+    row = _wait(tid)
+    assert row["status"] == "completed" and row["files"]
+
+    d = client.get(f"/v1/images/tasks/{tid}", headers=_hdr(token)).json()
+    item = d["result"]["data"][0]
+    assert item["url_origin"] == "https://k.example.com/6.png"   # 原链保留在 url_origin
+    assert item["url"] == item["url_gateway"]                    # 默认 url 已指向网关
+    assert "sig=" in item["url_gateway"] and item["bytes"] == len(PNG_RAW)
+
+    # 关键：用签名直链、不带任何鉴权头
+    gw = item["url_gateway"].split("?", 1)[1]
+    c = client.get(f"/v1/images/tasks/{tid}/content?{gw}")
+    assert c.status_code == 200 and c.headers["content-type"].startswith("image/")
+    assert c.content[:4] == b"\x89PNG"
+
+
+def test_content_proxy_fallback_when_mirror_failed(
+        client, token, make_provider, fake_upstream, monkeypatch):
+    """镜像失败 → 任务仍成功，content 退化为网关实时转发上游图。"""
+    from app import imagetasks
+
+    make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
+    fake_upstream(200, {"data": [{"url": "https://k.example.com/7.png"}]}, '{"data":[]}')
+    monkeypatch.setattr(imagetasks, "_fetch_image",
+                        lambda tid, i, url: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr(imagetasks, "_stream_remote",
+                        lambda url: JSONResponse({"proxied": url}, status_code=200))
+
+    r = client.post("/v1/images/generations",
+                    json={"model": "gpt-image-2", "prompt": "x", "async": True}, headers=_hdr(token))
+    tid = r.json()["id"]
+    row = _wait(tid)
+    assert row["status"] == "completed" and not row["files"]        # 没本地副本
     c = client.get(f"/v1/images/tasks/{tid}/content?index=0", headers=_hdr(token))
-    assert c.status_code == 404
-    assert c.json()["error"]["urls"] == ["https://k.example.com/6.png"]
+    assert c.status_code == 200 and c.json()["proxied"] == "https://k.example.com/7.png"
+
+
+def test_signature_link_expires(monkeypatch):
+    """签名直链过期就失效（24h TTL），过期后仍可用 Bearer 访问。"""
+    from app import imagetasks
+
+    exp = int(time.time()) + 60
+    assert imagetasks._sig_ok("imgtask_x", 0, exp, imagetasks._sign("imgtask_x", 0, exp))
+    assert not imagetasks._sig_ok("imgtask_x", 0, exp, "bad")
+    assert not imagetasks._sig_ok("imgtask_x", 0, exp, imagetasks._sign("imgtask_x", 1, exp))
+    assert not imagetasks._sig_ok("imgtask_x", 0, int(time.time()) - 10,
+                                  imagetasks._sign("imgtask_x", 0, int(time.time()) - 10))
 
 
 def test_cleanup_deletes_expired_task_and_files(db, tmp_path, monkeypatch):

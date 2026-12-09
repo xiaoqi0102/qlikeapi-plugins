@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -26,7 +28,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import store, utils
 
@@ -36,10 +38,21 @@ ASYNC_WORKERS = max(1, int(os.getenv("QLIKEAPI_ASYNC_WORKERS", "6") or 6))      
 TASK_TTL = max(60, int(os.getenv("QLIKEAPI_TASK_TTL", "86400") or 86400))       # 任务/图片保留秒数
 MAX_ACTIVE = max(1, int(os.getenv("QLIKEAPI_ASYNC_MAX_ACTIVE", "8") or 8))      # 单个令牌同时挂着的任务上限
 PUBLIC_BASE = (os.getenv("QLIKEAPI_PUBLIC_BASE", "https://img.qlike.top") or "").rstrip("/")
+# 上游图链（如 img*.lowseek.net）对国内客户端常常 2~6 KB/s、还会 Connection reset。
+# 任务完成时把图**镜像到本机**（和 b64 落盘同一目录），客户端改从本网关取（EdgeOne 加速），
+# 一个环境变量就能关掉：QLIKEAPI_IMAGE_MIRROR=off。
+MIRROR_MODE = (os.getenv("QLIKEAPI_IMAGE_MIRROR", "add") or "add").strip().lower()
+MIRROR_MAX_MB = max(1, int(os.getenv("QLIKEAPI_MIRROR_MAX_MB", "60") or 60))
+LINK_TTL = max(300, int(os.getenv("QLIKEAPI_TASK_LINK_TTL", "86400") or 86400))
+# url 字段指向哪：gateway（默认，客户端不改代码就能走 EdgeOne 加速）/ origin（保留上游原链）
+URL_MODE = (os.getenv("QLIKEAPI_IMAGE_URL_MODE", "gateway") or "gateway").strip().lower()
+
 
 def _img_dir() -> str:
     """落盘目录跟数据库同卷（测试里 store.DB_PATH 被 monkeypatch 也能跟着走）。"""
     return os.path.join(os.path.dirname(store.DB_PATH), "task-images")
+
+
 _Q: queue.Queue[tuple] = queue.Queue()
 _STARTED = False
 _START_LOCK = threading.Lock()
@@ -106,10 +119,13 @@ def _run(tid: str, body: dict, access: dict | None, edit: bool) -> None:
         return
 
     data, files = _persist_b64(tid, payload.get("data") or [])
+    if len(files) < len(data):
+        files.extend([None] * (len(data) - len(files)))
+    _mirror_urls(tid, data, files)                     # URL 型结果镜像到本机 + 签名直链
     payload["data"] = data
     _update(tid, status="completed", progress=100, finish_at=now, provider=provider,
             result=json.dumps(payload, ensure_ascii=False)[:200000],
-            files=json.dumps(files, ensure_ascii=False) if files else None, error=None)
+            files=json.dumps(files, ensure_ascii=False) if any(files) else None, error=None)
     print(f"[imagetask] {tid} completed in {now - int(_submitted_at(tid) or now)}s "
           f"via {provider or '?'}", flush=True)
 
@@ -129,24 +145,27 @@ def _sniff(raw: bytes) -> tuple[str, str]:
     return ".png", "image/png"
 
 
-def _persist_b64(tid: str, data: list[dict]) -> tuple[list[dict], list[str]]:
-    """上游只回 b64_json 时落盘，结果里换成可取图的 URL（免得几 MB JSON 塞在 SQLite 里）。"""
+def _persist_b64(tid: str, data: list[dict]) -> tuple[list[dict], list[str | None]]:
+    """上游回 b64_json 的项落盘；`files` 与 `data` **下标对齐**（非 b64 项占位 None）。"""
     out: list[dict] = []
-    files: list[str] = []
+    files: list[str | None] = []
     d = _img_dir()
     os.makedirs(d, exist_ok=True)
     for i, item in enumerate(data):
         if not isinstance(item, dict):
             out.append(item)
+            files.append(None)
             continue
         b64 = item.get("b64_json")
         if not b64:
             out.append(item)
+            files.append(None)
             continue
         try:
             raw = base64.b64decode(str(b64))
         except Exception:                              # noqa: BLE001 —— 解不开就原样返回，客户端自己解
             out.append(item)
+            files.append(None)
             continue
         ext, mime = _sniff(raw)
         path = os.path.join(d, f"{tid}-{i}{ext}")
@@ -154,11 +173,137 @@ def _persist_b64(tid: str, data: list[dict]) -> tuple[list[dict], list[str]]:
             f.write(raw)
         files.append(path)
         clone = {k: v for k, v in item.items() if k != "b64_json"}
-        clone["url"] = f"{PUBLIC_BASE}/v1/images/tasks/{tid}/content?index={i}"
+        clone["url"] = signed_url(tid, i)
         clone["mime_type"] = mime
         clone["bytes"] = len(raw)
         out.append(clone)
     return out, files
+
+
+# ------------------------------------------------------------------ 取图直链（签名）
+
+def _link_key() -> bytes:
+    """签名密钥：从实例密钥派生（不直接碰 crypto 的私有函数）。"""
+    seed = (os.environ.get("QLIKEAPI_ENC_KEY") or os.environ.get("QLIKEAPI_SECRET")
+            or "qlikeapi-image-task-link")
+    return hashlib.sha256(("image-task-link:" + seed).encode()).digest()
+
+
+def _sign(tid: str, index: int, exp: int) -> str:
+    msg = f"{tid}|{index}|{exp}".encode()
+    return hmac.new(_link_key(), msg, hashlib.sha256).hexdigest()[:40]
+
+
+def signed_url(tid: str, index: int, ttl: int | None = None) -> str:
+    """带签名的取图直链：**不需要 Authorization 头**。
+
+    这样客户端直接 GET 就能下（不会因为忘了带 Bearer 得到 401），
+    EdgeOne 也能把它当普通 GET 缓存，国内下载速度不再被上游图床拖死。
+    """
+    exp = int(time.time() + (ttl if ttl is not None else LINK_TTL))
+    return (f"{PUBLIC_BASE}/v1/images/tasks/{tid}/content"
+            f"?index={index}&exp={exp}&sig={_sign(tid, index, exp)}")
+
+
+def _sig_ok(tid: str, index: int, exp: Any, sig: Any) -> bool:
+    try:
+        exp_i = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_i < int(time.time()):
+        return False
+    return hmac.compare_digest(str(sig or ""), _sign(tid, index, exp_i))
+
+
+# ------------------------------------------------------------------ 图片镜像（上游图链太慢的解法）
+
+def _fetch_image(tid: str, index: int, url: str) -> tuple[str, int, str]:
+    """把上游图片下载到本机（限时 60s、限 MIRROR_MAX_MB）。"""
+    import httpx  # 延迟导入：只在镜像时才需要
+
+    d = _img_dir()
+    os.makedirs(d, exist_ok=True)
+    cap = MIRROR_MAX_MB * 1024 * 1024
+    tmp = os.path.join(d, f"{tid}-{index}.part")
+    total = 0
+    try:
+        with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True) as c:
+            with c.stream("GET", url) as r:
+                if r.status_code >= 400:
+                    raise ValueError(f"上游图片 HTTP {r.status_code}")
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_bytes(65536):
+                        total += len(chunk)
+                        if total > cap:
+                            raise ValueError(f"图片超过 {MIRROR_MAX_MB} MB 上限")
+                        f.write(chunk)
+        with open(tmp, "rb") as f:
+            head = f.read(16)
+        ext, mime = _sniff(head)
+        path = os.path.join(d, f"{tid}-{index}{ext}")
+        os.replace(tmp, path)
+        return path, total, mime
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _mirror_urls(tid: str, data: list[dict], files: list[str | None]) -> None:
+    """URL 型结果：镜像到本机 + 给每项加签名直链 `url_gateway`。
+
+    上游图链（img*.lowseek.net 等）对国内客户端实测只有 2~6 KB/s、还会 Connection reset，
+    而 4~5 MB 的未压缩 PNG 根本下不完。客户端改下 `url_gateway` 就走 EdgeOne。
+    镜像失败**不影响任务成功**：只是没有本地副本，content 端点会退化为实时流式代理。
+    """
+    for i, item in enumerate(data):
+        if not isinstance(item, dict):
+            continue
+        if i < len(files) and files[i]:
+            continue                                  # b64 已经落过盘，无需再镜像
+        u = item.get("url")
+        if not (isinstance(u, str) and u.startswith(("http://", "https://"))):
+            continue
+        gw = signed_url(tid, i)
+        item["url_gateway"] = gw
+        item["url_origin"] = u
+        if URL_MODE == "gateway":
+            item["url"] = gw                           # 客户端一行都不用改，自动走网关
+        if MIRROR_MODE == "off":
+            continue
+        try:
+            path, nbytes, mime = _fetch_image(tid, i, u)
+        except Exception as e:                        # noqa: BLE001 —— 镜像失败不能拖垮任务
+            print(f"[imagetask] {tid} mirror#{i} failed: {e!r}", flush=True)
+            continue
+        files[i] = path
+        item["bytes"] = nbytes
+        item["mime_type"] = mime
+
+
+def _stream_remote(url: str):
+    """本地没有副本时的兜底：网关实时转发上游图（慢，但客户端至少能拿到）。"""
+    import httpx
+
+    client = httpx.Client(timeout=httpx.Timeout(120.0, connect=15.0), follow_redirects=True)
+    resp = client.send(client.build_request("GET", url), stream=True)
+    if resp.status_code >= 400:
+        code = resp.status_code
+        resp.close()
+        client.close()
+        return JSONResponse({"error": {"message": f"上游图片下载失败：HTTP {code}",
+                                       "type": "upstream_error", "url": url}}, status_code=502)
+
+    def _gen():
+        try:
+            yield from resp.iter_bytes(65536)
+        finally:
+            resp.close()
+            client.close()
+
+    return StreamingResponse(_gen(), media_type=resp.headers.get("content-type") or "image/png")
 
 
 # ------------------------------------------------------------------ 生命周期
@@ -174,6 +319,8 @@ def _cleanup(force: bool = False) -> None:
     for r in store.rows("SELECT id, files FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?",
                         (cutoff,)):
         for p in _safe_json(r.get("files")):
+            if not p:
+                continue                               # files 里非落盘项是 null 占位
             try:
                 os.remove(p)
             except OSError:
@@ -293,36 +440,44 @@ def get_task(task_id: str, request: Request):
 def get_content(task_id: str, request: Request, index: int = 0):
     from . import relay
 
-    access, deny = relay._authorize(request)
-    if deny:
-        return deny
-    row = _visible(task_id, access)
+    # 两条通路：① 签名直链（推荐，无鉴权头 → EdgeOne 可缓存、客户端不会 401）
+    #          ② 访问令牌 / 控制台会话（老调用方式继续可用）
+    signed_ok = _sig_ok(task_id, index, request.query_params.get("exp"), request.query_params.get("sig"))
+    access: dict | None = None
+    if not signed_ok:
+        access, deny = relay._authorize(request)
+        if deny:
+            return deny
+    row = _visible(task_id, access or {"kind": "sig"})
     if not row:
         return JSONResponse({"error": {"message": f"任务不存在或不属于当前令牌：{task_id}",
                                        "type": "invalid_request_error"}}, status_code=404)
+
     files = _safe_json(row.get("files"))
-    if not files:
+    path = files[index] if 0 <= index < len(files) else None
+    if path and os.path.exists(path):
+        ext = os.path.splitext(str(path))[1].lower()
+        mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
+        return FileResponse(str(path), media_type=mime)
+
+    # 本地没副本（镜像失败 / 被 TTL 清掉）→ 退化为实时代理上游原图；上游链接失效就 502
+    payload: dict = {}
+    try:
+        payload = json.loads(row.get("result") or "{}") or {}
+    except Exception:                                  # noqa: BLE001
         payload = {}
-        try:
-            payload = json.loads(row.get("result") or "{}") or {}
-        except Exception:                              # noqa: BLE001
-            payload = {}
-        urls = [d.get("url") for d in (payload.get("data") or [])
-                if isinstance(d, dict) and d.get("url")]
-        return JSONResponse({"error": {"message": "该任务的图是上游直链，直接用 result.data[].url 下载，"
-                                                "不需要走 content 端点" if urls else
-                                                "该任务没有落盘图片（上游只回了 URL 或任务已清理）",
-                                       "type": "invalid_request_error", "urls": urls}}, status_code=404)
-    if index < 0 or index >= len(files):
-        return JSONResponse({"error": {"message": f"该任务只有 {len(files)} 张落盘图片，没有第 {index} 张",
-                                       "type": "invalid_request_error"}}, status_code=404)
-    path = files[index]
-    if not os.path.exists(path):
-        return JSONResponse({"error": {"message": "图片文件已过期（任务按 TTL 自动清理）",
-                                       "type": "invalid_request_error"}}, status_code=404)
-    ext = os.path.splitext(path)[1].lower()
-    mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
-    return FileResponse(path, media_type=mime)
+    data = payload.get("data") or []
+    url = None
+    if 0 <= index < len(data) and isinstance(data[index], dict):
+        # 用**原链**：url 可能已被换成网关自己的签名地址，拿它代理会自己请求自己
+        url = data[index].get("url_origin") or data[index].get("url")
+    if (isinstance(url, str) and url.startswith(("http://", "https://"))
+            and not url.startswith(PUBLIC_BASE)):
+        _cleanup()
+        return _stream_remote(url)
+    return JSONResponse({"error": {"message": f"该任务没有第 {index} 张可取图片"
+                                            + ("（上游图链已过期或任务已清理）" if data else "（任务没有结果）"),
+                                   "type": "invalid_request_error"}}, status_code=404)
 
 
 @router.delete("/images/tasks/{task_id}")
@@ -337,6 +492,8 @@ def delete_task(task_id: str, request: Request):
         return JSONResponse({"error": {"message": f"任务不存在或不属于当前令牌：{task_id}",
                                        "type": "invalid_request_error"}}, status_code=404)
     for p in _safe_json(row.get("files")):
+        if not p:
+            continue
         try:
             os.remove(p)
         except OSError:

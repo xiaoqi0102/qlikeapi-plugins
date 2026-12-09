@@ -2,7 +2,7 @@
 
 > **适用服务**：Qlike 图片网关（`https://img.qlike.top`）
 > **适用版本**：qlikeapi-plugins **v3.22.0** 及以上
-> **文档版本**：v1.2 · 2026-12-09
+> **文档版本**：v1.3 · 2026-12-09
 > **面向对象**：需要调图的后端 / 客户端开发者
 
 ---
@@ -311,21 +311,28 @@ completed（成功，progress=100，result 有图）   或   failed（失败，p
 **A. URL 型（大多数渠道）**
 
 ```json
-{"url":"https://img4.lowseek.net/images/...png","width":1254,"height":1254}
+{
+  "url": "https://img.qlike.top/v1/images/tasks/imgtask_d233…/content?index=0&exp=…&sig=…",
+  "url_origin": "https://img4.lowseek.net/images/...png",
+  "url_gateway": "https://img.qlike.top/v1/images/tasks/imgtask_d233…/content?index=0&exp=…&sig=…",
+  "bytes": 2265945, "mime_type": "image/png",
+  "width": 1254, "height": 1254
+}
 ```
 
-直接下载即可，**不需要** `Authorization`。
+v3.23.0 起，**`url` 默认就是网关的签名直链**（上游原链保留在 `url_origin`）：
+任务完成时网关已经把图镜像到本机，你去下载走的是 EdgeOne，**不需要任何 `Authorization` 头**，
+也不用再受上游图床（`img*.lowseek.net`）跨境慢速的折磨。详见 §7.4。
 
 **B. base64 型（上游只回 b64 的渠道）**
 
-网关会把 b64 落盘成文件，结果里换成本地链接：
+网关把 b64 落盘成文件，结果里同样换成签名直链：
 
 ```json
-{"url":"https://img.qlike.top/v1/images/tasks/imgtask_d233…/content?index=0",
+{"url":"https://img.qlike.top/v1/images/tasks/imgtask_d233…/content?index=0&exp=…&sig=…",
  "mime_type":"image/png","bytes":1573204}
 ```
 
-这个 URL **必须带同一个 `Authorization` 头**才能下载（不是公开链接）。
 
 ### 7.2 `GET /v1/images/tasks/{task_id}/content?index=N`
 
@@ -343,6 +350,32 @@ completed（成功，progress=100，result 有图）   或   failed（失败，p
 - 上游图链是**临时直链**（不同渠道有效期从几小时到一天不等），过期即 403/404；
 - 任务记录保留 **24 小时**，之后连任务行和落盘文件一起清；
 - **生产建议**：拿到 `result` 后立刻下载并转存到自己的对象存储 / OSS，别把网关 URL 当长期地址。
+
+---
+
+### 7.4 上游图链下载太慢（国内 2~6 KB/s / Connection reset）
+
+**现象**：拿到 `img*.lowseek.net` 的链接直接下，只有 **2~6 KB/s**，还会 `Connection was reset` 或 200s 超时；
+图片是 4~5 MB 的未压缩 PNG，根本下不完。（同一张图在服务器侧首下 2~3 秒，复下 0.3 秒——慢的是跨境 + 冷回源。）
+
+**原因**：每张生成的图都是**全新 URL**，CDN 对它永远是冷缓存（首包 1.0~1.3 秒 + 回源 0.7~1.6 MB/s），
+再叠加国内到该 CDN 的跨境链路损耗。
+
+**解法（v3.23.0 默认已生效，客户端不用改代码）**：任务完成时网关把图**镜像到本机**，
+`result.data[].url` 直接给网关签名直链（走 EdgeOne）。你如果原本就读 `url`，什么都不用改。
+
+| 字段 | 含义 |
+|---|---|
+| `url` | **推荐下载地址**：网关签名直链（EdgeOne 加速，无需鉴权头） |
+| `url_origin` | 上游原链（保留备查；可能慢、可能已过期） |
+| `url_gateway` | 同 `url`，语义更明确，客户端想显式区分时用 |
+| `bytes` / `mime_type` | 镜像后的实际大小与类型（镜像失败时没有这两个字段） |
+
+- 签名直链有效期 **24 小时**（`QLIKEAPI_TASK_LINK_TTL`），过期后仍可用 `Authorization` 走 `/content`；
+- 镜像失败（上游 4xx、超过 `QLIKEAPI_MIRROR_MAX_MB`=60MB、超时 60s）**不影响任务成功**，
+  只是没有本地副本，`/content` 会退化为网关实时转发（更慢）；
+- 想回到「`url` 就是上游原链」的老行为：容器环境变量 `QLIKEAPI_IMAGE_URL_MODE=origin`；
+- 完全关掉镜像：`QLIKEAPI_IMAGE_MIRROR=off`（此时 `url` 仍是网关地址但本地无副本，下载即实时代理）。
 
 ---
 
@@ -548,6 +581,9 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 | 后台并发生图线程 | **6** | 队列里的任务按顺序占用线程 | `QLIKEAPI_ASYNC_WORKERS` |
 | 任务 / 结果保留 | **24 小时** | 到期任务行 + 落盘文件一起清 | `QLIKEAPI_TASK_TTL` |
 | 渠道级并发闸门 | 按渠道 `max_concurrency` | 渠道满时换下一档渠道，而不是傻等 | 渠道 `options` |
+| 取图镜像 | 开（`add`） | 任务完成时把上游图下载到本机，给签名直链 | `QLIKEAPI_IMAGE_MIRROR`（off 关闭） |
+| 单张镜像上限 | 60 MB | 超过就不镜像（只留实时转发） | `QLIKEAPI_MIRROR_MAX_MB` |
+| 签名直链有效期 | 24 小时 | 与任务 TTL 同寿命 | `QLIKEAPI_TASK_LINK_TTL` |
 | 单次查询超时 | 无（查询很快） | 轮询接口只读库 | — |
 
 **给客户端的建议**：
@@ -646,7 +682,8 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 
 ---
 
-*文档版本 v1.2 · 2026-12-09 · 对应 qlikeapi-plugins v3.22.0*
+*文档版本 v1.3 · 2026-12-09 · 对应 qlikeapi-plugins v3.23.0*
 
 > v1.1：补充「参考图 URL 由网关自己抓取」的实测口径与失败边界（§5.3）。
 > v1.2：补上游无外网出口的实测证据（lowseek 自拉 URL 必失败，curl 7）。
+> v1.3：新增「图链镜像 + 签名直链」：`url` 默认指向网关（EdgeOne），上游图床慢速不再影响下载（§7.4）。

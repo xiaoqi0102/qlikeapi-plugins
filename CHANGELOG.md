@@ -1,3 +1,23 @@
+## 2026-12-09 — v3.23.0：异步任务图链镜像 + 签名直链（解决国内下载 2~6 KB/s）
+
+用户实测：直连 `img*.lowseek.net` 下载生成图只有 **2~6 KB/s**，频繁 `Connection was reset` / 200s 超时
+（图是 4~5 MB 未压缩 PNG，根本下不完）。服务器侧对照：首下 2~3 秒、复下 0.3 秒 —— 慢在跨境 + CDN 冷回源
+（每张图都是新 URL，永远冷）。
+
+- **镜像**：任务完成时把 URL 型结果下载到本机（`<DB目录>/task-images/`，与 b64 落盘同目录），
+  限时 60s、限 `QLIKEAPI_MIRROR_MAX_MB`（默认 60MB）。镜像失败**不影响任务成功**，只是没有本地副本。
+- **签名直链**：`GET /v1/images/tasks/{id}/content?index=N&exp=…&sig=…`，HMAC-SHA256（实例密钥派生），
+  **不需要 Authorization 头** ⇒ 客户端直接 GET 就能下、EdgeOne 也能按普通 GET 缓存。TTL 24h。
+- **`url` 默认换成网关直链**（`QLIKEAPI_IMAGE_URL_MODE=gateway`）：客户端原样读 `url` 即刻受益，不用改代码；
+  上游原链保留在 `url_origin`，另有语义化别名 `url_gateway`。
+- **兜底**：本地无副本时 `/content` 退化为实时流式代理（用 `url_origin`，避免代理到网关自己）。
+- **配置**：`QLIKEAPI_IMAGE_MIRROR`（off 关镜像）、`QLIKEAPI_IMAGE_URL_MODE`（origin 回退老行为）、
+  `QLIKEAPI_MIRROR_MAX_MB`、`QLIKEAPI_TASK_LINK_TTL`。
+- **实测**：异步 gpt-image-2 → 30s 完成，落盘 2,265,945 B PNG；签名直链无鉴权头下载 200（公网 3.71 MB/s、
+  站内直连 13.9 MB/s）；篡改 sig/exp → 401。
+- **测试**：`tests/test_image_tasks.py` 14 例（新增镜像+无 Bearer 下载、镜像失败代理兜底、签名过期校验），
+  `make check` 481 passed。
+
 ## 2026-12-09 — v3.22.0：异步生图（图片任务面）
 
 同步生图一张要 25~250 秒（参考图越多越慢），公网入口在 EdgeOne 后面容易被回源超时打成 524，
