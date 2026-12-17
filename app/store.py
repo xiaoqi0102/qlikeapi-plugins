@@ -161,6 +161,8 @@ MIGRATIONS = [
     # v3.21：素材日志拆分 —— 生成过程中自动发生的 base64↔直链转换单独成行，
     #        并用 parent_log_id 挂回它所属的那条生成日志（请求日志里只留一个「看素材日志」的入口）
     ("logs", "parent_log_id", "INTEGER"),
+    # v3.24：对象存储（R2）里的 object key，与 files 下标对齐（本地文件上传后即删）
+    ("image_tasks", "objects", "TEXT"),
 ]
 
 

@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from . import store, utils
+from . import objectstore, store, utils
 
 router = APIRouter()
 
@@ -147,10 +147,13 @@ def _run(tid: str, body: dict, access: dict | None, edit: bool) -> None:
     if len(files) < len(data):
         files.extend([None] * (len(data) - len(files)))
     _mirror_urls(tid, data, files)                     # URL 型结果镜像到本机 + 签名直链
+    objects = _upload_objects(tid, files)              # 配了 R2：上传对象存储并删本地文件
     payload["data"] = data
     _update(tid, status="completed", progress=100, finish_at=now, provider=provider,
             result=json.dumps(payload, ensure_ascii=False)[:200000],
-            files=json.dumps(files, ensure_ascii=False) if any(files) else None, error=None)
+            files=json.dumps(files, ensure_ascii=False) if any(files) else None,
+            objects=json.dumps(objects, ensure_ascii=False) if any(objects) else None,
+            error=None)
     print(f"[imagetask] {tid} completed in {now - int(_submitted_at(tid) or now)}s "
           f"via {provider or '?'}", flush=True)
 
@@ -308,6 +311,61 @@ def _mirror_urls(tid: str, data: list[dict], files: list[str | None]) -> None:
         item["mime_type"] = mime
 
 
+def _upload_objects(tid: str, files: list[str | None]) -> list[str | None]:
+    """把落盘图片上传对象存储（R2），成功即删本地文件并记下 object key（下标对齐）。
+
+    没配 R2 直接返回全 None（行为与原来一致：本地落盘 + FileResponse）。
+    上传失败**不影响任务成功**：本地文件保留，content 仍走 FileResponse。
+    """
+    objs: list[str | None] = [None] * len(files)
+    if not objectstore.enabled():
+        return objs
+    pre = objectstore.prefix()
+    for i, p in enumerate(files):
+        if not p:
+            continue
+        ext = os.path.splitext(p)[1].lower() or ".png"
+        mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
+        key = f"{pre}{tid}/{i}{ext}"
+        try:
+            nbytes = objectstore.put_file(key, p, mime)
+        except Exception as e:                        # noqa: BLE001 —— 上传失败不能拖垮任务
+            print(f"[imagetask] {tid} upload#{i} failed: {e!r}", flush=True)
+            continue
+        objs[i] = key
+        files[i] = None
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        print(f"[imagetask] {tid} #{i} → r2:{key} ({nbytes} B)", flush=True)
+    return objs
+
+
+def _stream_object(key: str):
+    """本地没副本时从对象存储流式取图（签名直链仍由网关出，客户端无感）。"""
+    try:
+        resp, client = objectstore.open_stream(key)
+    except Exception as e:                            # noqa: BLE001
+        return JSONResponse({"error": {"message": f"对象存储取图失败：{e!r}",
+                                       "type": "storage_error"}}, status_code=502)
+    if resp.status_code >= 400:
+        code = resp.status_code
+        resp.close()
+        client.close()
+        return JSONResponse({"error": {"message": f"对象存储取图失败：HTTP {code}",
+                                       "type": "storage_error"}}, status_code=502)
+
+    def _gen():
+        try:
+            yield from resp.iter_bytes(65536)
+        finally:
+            resp.close()
+            client.close()
+
+    return StreamingResponse(_gen(), media_type=resp.headers.get("content-type") or "image/png")
+
+
 def _stream_remote(url: str):
     """本地没有副本时的兜底：网关实时转发上游图（慢，但客户端至少能拿到）。"""
     import httpx
@@ -341,7 +399,7 @@ def _cleanup(force: bool = False) -> None:
         return
     _last_clean = now
     cutoff = int(now - TASK_TTL)
-    for r in store.rows("SELECT id, files FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?",
+    for r in store.rows("SELECT id, files, objects FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?",
                         (cutoff,)):
         for p in _safe_json(r.get("files")):
             if not p:
@@ -350,6 +408,9 @@ def _cleanup(force: bool = False) -> None:
                 os.remove(p)
             except OSError:
                 pass
+        for k in _safe_json(r.get("objects")):
+            if k:
+                objectstore.delete(str(k))
     store.execute("DELETE FROM image_tasks WHERE finish_at IS NOT NULL AND finish_at < ?", (cutoff,))
 
 
@@ -485,6 +546,13 @@ def get_content(task_id: str, request: Request, index: int = 0):
         mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
         return FileResponse(str(path), media_type=mime)
 
+    # 本地没副本 → 对象存储（R2）里的对象；再没有才退化为实时代理上游原图
+    objects = _safe_json(row.get("objects"))
+    obj_key = objects[index] if 0 <= index < len(objects) else None
+    if obj_key and objectstore.enabled():
+        _cleanup()
+        return _stream_object(str(obj_key))
+
     # 本地没副本（镜像失败 / 被 TTL 清掉）→ 退化为实时代理上游原图；上游链接失效就 502
     payload: dict = {}
     try:
@@ -523,5 +591,8 @@ def delete_task(task_id: str, request: Request):
             os.remove(p)
         except OSError:
             pass
+    for k in _safe_json(row.get("objects")):
+        if k:
+            objectstore.delete(str(k))
     store.execute("DELETE FROM image_tasks WHERE id=?", (task_id,))
     return {"ok": True, "id": task_id}

@@ -1,7 +1,9 @@
 """异步生图任务面：提交 → 轮询 → 取结果（全部零成本，上游一律被 mock）。"""
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.responses import JSONResponse
@@ -286,3 +288,101 @@ def test_cleaner_thread_runs_without_traffic(monkeypatch, db):
     names = {t.name for t in threading.enumerate()}
     assert "imagetask-cleaner" in names
     assert any(n.startswith("imagetask-") and n != "imagetask-cleaner" for n in names)
+
+
+# ------------------------------------------------------------------ 对象存储（R2）
+
+class _FakeResp:
+    status_code = 200
+    headers = {"content-type": "image/png"}
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def iter_bytes(self, n=65536):
+        yield self._data
+
+    def close(self):
+        pass
+
+
+class _FakeCli:
+    def close(self):
+        pass
+
+
+def _r2_env(monkeypatch):
+    monkeypatch.setenv("QLIKEAPI_R2_ACCOUNT_ID", "acct-test")
+    monkeypatch.setenv("QLIKEAPI_R2_BUCKET", "qlike-images")
+    monkeypatch.setenv("QLIKEAPI_R2_ACCESS_KEY", "ak-test")
+    monkeypatch.setenv("QLIKEAPI_R2_SECRET_KEY", "sk-test")
+
+
+def test_r2_upload_replaces_local_file_and_content_streams_from_object(
+        client, token, make_provider, fake_upstream, monkeypatch):
+    """配了 R2：b64 结果上传对象存储、本地文件删掉，content 从对象存储流式回给客户端。"""
+    from app import imagetasks, objectstore
+
+    _r2_env(monkeypatch)
+    uploaded: dict[str, bytes] = {}
+
+    def _put(key, data, content_type="application/octet-stream"):
+        uploaded[key] = data
+        return len(data)
+
+    monkeypatch.setattr(objectstore, "put_bytes", _put)
+    monkeypatch.setattr(objectstore, "open_stream",
+                        lambda key: (_FakeResp(uploaded[key]), _FakeCli()))
+
+    make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
+    fake_upstream(200, {"data": [{"b64_json": PNG_B64}]}, '{"data":[]}')
+    r = client.post("/v1/images/generations",
+                    json={"model": "gpt-image-2", "prompt": "x", "async": True}, headers=_hdr(token))
+    tid = r.json()["id"]
+    row = _wait(tid)
+    assert row["status"] == "completed"
+    assert json.loads(row["objects"]) == [f"tasks/{tid}/0.png"]
+    assert not row["files"]                                  # 本地文件已删
+    assert uploaded[f"tasks/{tid}/0.png"][:4] == b"\x89PNG"
+    assert not list(Path(imagetasks._img_dir()).glob(f"{tid}*"))
+
+    c = client.get(f"/v1/images/tasks/{tid}/content?index=0", headers=_hdr(token))
+    assert c.status_code == 200 and c.headers["content-type"].startswith("image/")
+    assert c.content[:4] == b"\x89PNG"
+
+
+def test_r2_cleanup_deletes_objects(db, monkeypatch):
+    """TTL 到期：任务行、本地文件、对象存储里的对象一起清。"""
+    from app import imagetasks, objectstore
+
+    _r2_env(monkeypatch)
+    deleted: list[str] = []
+    monkeypatch.setattr(objectstore, "delete", lambda k: deleted.append(k) or True)
+    monkeypatch.setattr(imagetasks, "TASK_TTL", 10)
+    old = int(time.time()) - 3600
+    store.execute("INSERT INTO image_tasks(id, token_id, status, submit_at, finish_at, objects)"
+                  " VALUES('imgtask_r2old', 1, 'completed', ?, ?, ?)",
+                  (old, old + 1, '["tasks/imgtask_r2old/0.png"]'))
+    imagetasks._cleanup(force=True)
+    assert store.one("SELECT id FROM image_tasks WHERE id='imgtask_r2old'") is None
+    assert deleted == ["tasks/imgtask_r2old/0.png"]
+
+
+def test_r2_upload_failure_keeps_local_file(client, token, make_provider, fake_upstream, tmp_path, monkeypatch):
+    """上传失败不影响任务成功：本地文件保留，content 仍走本地 FileResponse。"""
+    from app import imagetasks, objectstore
+
+    _r2_env(monkeypatch)
+    monkeypatch.setattr(objectstore, "put_file",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("r2 down")))
+    monkeypatch.setattr(imagetasks, "_fetch_image", _fake_fetch(tmp_path))
+
+    make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
+    fake_upstream(200, {"data": [{"url": "https://k.example.com/8.png"}]}, '{"data":[]}')
+    r = client.post("/v1/images/generations",
+                    json={"model": "gpt-image-2", "prompt": "x", "async": True}, headers=_hdr(token))
+    tid = r.json()["id"]
+    row = _wait(tid)
+    assert row["status"] == "completed" and row["files"] and not row["objects"]
+    c = client.get(f"/v1/images/tasks/{tid}/content?index=0", headers=_hdr(token))
+    assert c.status_code == 200 and c.content[:4] == b"\x89PNG"

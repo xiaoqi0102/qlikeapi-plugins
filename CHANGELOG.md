@@ -1,3 +1,22 @@
+## 2026-12-17 — v3.24.0：图片存对象存储（Cloudflare R2）
+
+img 站图片原先只落本机 `/data/task-images/`，随 24h TTL 一起删。接 R2 后对象存云端，不占服务器磁盘、
+任务可保留更久，对外仍是 `img.qlike.top` 的签名直链（客户端零改动，仍走 EdgeOne 缓存）。
+
+- **新增 `app/objectstore.py`**：Cloudflare R2（S3 兼容）后端，手写 SigV4 签名，**不引入 boto3**。
+  配置全走环境变量（`QLIKEAPI_R2_ACCOUNT_ID` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY`，
+  可选 `_ENDPOINT` / `_PREFIX` / `_PUBLIC_BASE`）；没配齐 = 未启用，行为与原来一致。
+- **异步生图（`imagetasks.py`）**：b64 落盘 / URL 镜像之后，把本地图片上传 R2（key `tasks/<tid>/<i><ext>`），
+  上传成功即删本地文件并记下 `image_tasks.objects`（与 `files` 下标对齐）。
+  `/content` 取图顺序：本地文件 → 对象存储流式回 → 上游原链实时代理。
+  上传失败**不影响任务成功**（本地文件保留，照常 FileResponse）。
+- **清理/删除**：TTL 到期或客户端 `DELETE /v1/images/tasks/{id}` 时，本地文件与 R2 对象一起删。
+- **保留期**：本实例把 `QLIKEAPI_TASK_TTL` / `QLIKEAPI_TASK_LINK_TTL` 调到 **7 天**（604800 秒），
+  配合 R2 不再受单机磁盘限制；清理定时器仍每 10 分钟跑。
+- **测试**：`tests/test_objectstore.py`（配置/前缀/签名稳定性）+ `tests/test_image_tasks.py` 新增 3 例
+  （上传后本地删除并从对象存储取图、TTL 清理同时删对象、上传失败回退本地文件），`make check` 全绿。
+- **实测**：R2 bucket `qlike-images`（APAC），PUT/GET/DELETE 走 SigV4 200；见部署记录。
+
 ## 2026-12-09 — v3.23.0：异步任务图链镜像 + 签名直链（解决国内下载 2~6 KB/s）
 
 用户实测：直连 `img*.lowseek.net` 下载生成图只有 **2~6 KB/s**，频繁 `Connection was reset` / 200s 超时

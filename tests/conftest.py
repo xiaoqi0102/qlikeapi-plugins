@@ -28,6 +28,10 @@ os.environ["QLIKEAPI_SECURE_COOKIE"] = "0"      # 测试走 http，不设 Secure
 os.environ["QLIKEAPI_AUTO_DISABLE_AFTER"] = "3"
 os.environ["QLIKEAPI_AUTO_RECOVER_SEC"] = "600"
 os.environ["QLIKEAPI_PROBE_TIMEOUT"] = "5"
+# 对象存储（R2）默认不启用：宿主 shell 里带进来的 QLIKEAPI_R2_* 一律清掉，用例自己 setenv
+for _k in list(os.environ):
+    if _k.startswith("QLIKEAPI_R2_"):
+        os.environ.pop(_k, None)
 
 MASTER = os.environ["QLIKEAPI_UP_TOKEN"]
 MASTER_HEADERS = {"x-qlikeapi-token": MASTER}
