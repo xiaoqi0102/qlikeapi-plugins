@@ -367,7 +367,7 @@ v3.23.0 起，**`url` 默认就是网关的签名直链**（上游原链保留�
 
 | 字段 | 含义 |
 |---|---|
-| `url` | **推荐下载地址**：网关签名直链（EdgeOne 加速，无需鉴权头） |
+| `url` | **推荐下载地址**：网关签名直链（EdgeOne 加速，无需鉴权头）；bucket 绑了自定义域名时是 R2 公网直链（见 §7.5） |
 | `url_origin` | 上游原链（保留备查；可能慢、可能已过期） |
 | `url_gateway` | 同 `url`，语义更明确，客户端想显式区分时用 |
 | `bytes` / `mime_type` | 镜像后的实际大小与类型（镜像失败时没有这两个字段） |
@@ -377,6 +377,21 @@ v3.23.0 起，**`url` 默认就是网关的签名直链**（上游原链保留�
   只是没有本地副本，`/content` 会退化为网关实时转发（更慢）；
 - 想回到「`url` 就是上游原链」的老行为：容器环境变量 `QLIKEAPI_IMAGE_URL_MODE=origin`；
 - 完全关掉镜像：`QLIKEAPI_IMAGE_MIRROR=off`（此时 `url` 仍是网关地址但本地无副本，下载即实时代理）。
+
+---
+
+### 7.5 存到对象存储（Cloudflare R2）与多存储聚合
+
+配了 R2 后，任务完成时的流程变成：**下载/解码 → 上传 R2 → 删本地文件**；`/content` 取图时从 R2 流式回给客户端
+（上传失败不影响任务成功，本地文件保留照常 `FileResponse`）。
+
+- 对象 key：`tasks/<任务号>/<序号>.<ext>`；到期清理（TTL 3 天）时本地文件、任务行与 R2 对象一起删；
+  另建议在 bucket 上配生命周期规则兜底（`uploads/` 下素材也 3 天自动删）。
+- **公网直链**：bucket 绑了自定义域名并配置 `QLIKEAPI_R2_PUBLIC_BASE` 后，`result.data[].url` 直接是
+  `https://cdn.<域名>/tasks/…`（客户端直连 CF CDN，不占网关带宽）；`url_gateway` 仍是网关签名直链（兜底）。
+- **多存储聚合**：控制台「对象存储」页可配多个 R2（不同账号/桶），上传按列表顺序**轮询**，某家失败自动换下一家；
+  配置存库（`settings` scope=`storage`，密钥加密）。库里没配时回退 `QLIKEAPI_R2_*` 环境变量那一条。
+- 免费额度：每月 10 GB 存储 / 100 万次 Class A / 1000 万次 Class B，出流量免费（按 Cloudflare 账号计，同账号多桶不叠加）。
 
 ---
 
@@ -585,7 +600,7 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 | 清理定时器 | 每 **10 分钟** | 空闲时也清；不靠「下次请求顺手清」 | `QLIKEAPI_CLEAN_INTERVAL` |
 | 渠道级并发闸门 | 按渠道 `max_concurrency` | 渠道满时换下一档渠道，而不是傻等 | 渠道 `options` |
 | 取图镜像 | 开（`add`） | 任务完成时把上游图下载到本机，给签名直链 | `QLIKEAPI_IMAGE_MIRROR`（off 关闭） |
-| 对象存储（R2） | 关（不配即本机磁盘） | 配齐 4 个 `QLIKEAPI_R2_*` 后图片存 R2、删本地文件，取图从 R2 流式回 | `QLIKEAPI_R2_ACCOUNT_ID` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` |
+| 对象存储（R2） | 关（不配即本机磁盘） | 控制台「对象存储」页配多个 R2 轮询上传（库里没配才读 `QLIKEAPI_R2_*` 环境变量）；图片存 R2、删本地文件，取图从 R2 流式回 | 控制台「对象存储」页 / `QLIKEAPI_R2_ACCOUNT_ID` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` |
 | R2 公网域名 | 空（继续走网关签名直链） | bucket 绑了自定义域名时填它，结果 `url` 直接给 `https://cdn.…/tasks/…` | `QLIKEAPI_R2_PUBLIC_BASE` |
 | 单张镜像上限 | 60 MB | 超过就不镜像（只留实时转发） | `QLIKEAPI_MIRROR_MAX_MB` |
 | 签名直链有效期 | 24 小时（本实例配 3 天） | 与任务 TTL 同寿命 | `QLIKEAPI_TASK_LINK_TTL` |

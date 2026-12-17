@@ -32,6 +32,10 @@ app/
 ├── store.py       数据层：SQLite（渠道/令牌/路由/价格/日志/健康/站点/任务）+ 加密落库
 ├── crypto.py      落库密钥加密（标准库 Encrypt-then-MAC）
 ├── balances.py    站点余额取数器（插件式：newapi / sub2api / deepseek / siliconflow / openai_billing / custom / manual）
+├── objectstore.py 对象存储后端（Cloudflare R2 / S3 兼容 SigV4，多存储轮询、引用 store_id|key）
+├── imagetasks.py  异步生图任务面（提交 / 轮询 / 取图 / 镜像 / 到期清理）
+├── media.py       素材上传中转（/v1/files → 公网直链，链路存库）
+├── imagehost.py   参考图形态适配（base64 ↔ 公网直链，链路存库）
 └── static/        控制台前端（原生 JS + 本地自托管 Bootstrap/Tabler Icons/Chart.js）
 ```
 

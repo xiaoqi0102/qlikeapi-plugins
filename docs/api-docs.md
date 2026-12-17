@@ -548,7 +548,7 @@ Base64 / 本地文件一律不收。而 New API 的任务插件沙箱里，插�
 |---|---|
 | 鉴权 | `Authorization: Bearer <你的令牌>`；也支持 `?token=<令牌>`（客户端加不了请求头时用） |
 | 入参（三选一） | ① `multipart/form-data` 直接传文件（字段名随意，如 `file`）<br>② `application/json`：`{"data_url":"data:image/png;base64,..."}`、`{"base64":"..."}`、`{"url":"https://..."}`<br>③ 裸字节：`Content-Type: image/png` 直接 POST 文件内容 |
-| 可选参数 | `?target=sudashui` / `jiasu` / `imgbb` / `uguu` 指定落到哪个站点；`?format=text` 只回纯文本直链 |
+| 可选参数 | `?target=r2` / `sudashui` / `jiasu` / `imgbb` / `uguu` 指定落到哪个站点（默认链路 `r2 → 速搭水 → 佳速 → imgbb → uguu`，配了自建 R2 就优先落 R2）；`?format=text` 只回纯文本直链 |
 | 返回 | `{"ok":true,"url":"https://…","host":"…","host_label":"…","mime":"video/mp4","bytes":123456,"expires":"…","attempts":[…​]}` |
 
 已经是公网 http(s) 直链的素材**原样返回**（不转存、不消耗额度）；素材不落本站磁盘。
@@ -708,3 +708,4 @@ curl "https://api.qlike.top/v1/files?target=sudashui" \
 | 2026-10-08 | v1.0 | 首版：文本 / 图片 / 视频三线接口、35 个在线模型、能力矩阵与素材规则 |
 | 2026-10-08 | v1.1 | 新增 §8 素材上传中转（`POST /v1/files`，图片/视频/音频 → 公网直链）；新增在线文档与 Markdown 下载 |
 | 2026-12-09 | v1.2 | 新增 §6.5 异步生图：`async:true` 提交返任务号 → `GET /v1/images/tasks/{id}` 轮询 → `content` 取 b64 图；仅对 `img.qlike.top` 直连令牌开放 |
+| 2026-12-17 | v1.3 | 图片与素材接入 Cloudflare R2：结果 `url` 可直给 `https://cdn.<域名>/tasks/…` 公网直链；`/v1/files` 素材优先落自建 R2（`uploads/…`，3 天自动清理）；任务保留期 3 天；控制台新增「对象存储」页可配多个 R2 轮询 |

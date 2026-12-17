@@ -32,6 +32,14 @@
 | `QLIKEAPI_MAX_WAITING` | `32` | 等待队列上限，超过直接拒（防止请求无限堆积把内存吃光） |
 | `QLIKEAPI_MAX_ROUTE_ATTEMPTS` | `6` | 一条请求最多打几次上游（含同档重试与降级换家） |
 | `QLIKEAPI_IMPORT_ENV` | 空 | 只读挂载的宿主机 `.env` 路径，控制台「从 .env 导入站点」会读它 |
+| `QLIKEAPI_R2_ACCOUNT_ID` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` | 空 | **对象存储（Cloudflare R2）**。配齐 4 项即启用：异步生图结果与素材上传存 R2、删本地文件。控制台「对象存储」页配了存储时**以库里为准**，没配才用这组环境变量 |
+| `QLIKEAPI_R2_ENDPOINT` | `https://<account>.r2.cloudflarestorage.com` | R2 的 S3 端点（一般不用改） |
+| `QLIKEAPI_R2_PREFIX` | `tasks/` | 生图结果的对象 key 前缀（参考素材固定走 `uploads/`） |
+| `QLIKEAPI_R2_PUBLIC_BASE` | 空 | bucket 绑了自定义域名时填（如 `https://cdn.example.com`）：结果 `url` 直接给公网直链 |
+| `QLIKEAPI_TASK_TTL` | `86400` | 异步生图任务与图片保留秒数（本实例配 `259200` = 3 天） |
+| `QLIKEAPI_TASK_LINK_TTL` | `86400` | 签名直链有效期（秒），默认与任务 TTL 同寿命 |
+| `QLIKEAPI_IMAGE_MIRROR` | `add` | 异步任务完成时把上游图镜像到存储（`off` 关闭镜像） |
+| `QLIKEAPI_MIRROR_MAX_MB` | `60` | 单张镜像上限（MB） |
 
 密钥生成：
 
@@ -228,3 +236,28 @@ gpt::sk-bbbb...
 | 上游经常限流 | 调小（如 3），让它快速切走；同时给同模型多配一家做备胎 |
 | 想人工确认再恢复 | 保持默认：冷却到期后仍要探活通过 |
 | 只想临时摘掉一家 | 直接在控制台点停用（人工停用不会被自动恢复） |
+
+---
+
+## 8. 对象存储（控制台 → 对象存储）
+
+异步生图结果（`tasks/…`）和参考素材（`uploads/…`）都可以存到 **Cloudflare R2**。配置在控制台「对象存储」页，
+落库 `settings` 表 `scope=storage`（`{"stores":[...]}`，`secret_key` 加密落库，接口只回掩码）。
+
+| 字段 | 说明 |
+|---|---|
+| 名称 / `id` | 展示用名称；`id` 自动生成（`r2-xxxxxx`），对象引用 `store_id|key` 靠它找回存储 |
+| Account ID / Bucket | Cloudflare 账号 ID + bucket 名 |
+| Access Key ID / Secret Access Key | R2 的 S3 凭据：`Access Key ID` = API Token 的 `id`，`Secret Access Key` = `sha256(token 的 value)` |
+| 公网域名 `public_base` | bucket 绑了自定义域名才填（如 `https://cdn.example.com`）；不填就继续走网关签名直链 |
+| 对象前缀 `prefix` | 默认 `tasks/`（生图结果）；素材上传固定 `uploads/<日期>/` |
+| S3 端点 `endpoint` | 可留空，默认 `https://<account>.r2.cloudflarestorage.com` |
+| 启用 | 停用的存储不参与轮询 |
+
+- **多存储聚合**：配多个存储时按列表顺序**轮询上传**（round-robin），某家失败自动换下一家；取图/删除按对象引用里的 `store_id` 找回原存储。
+- **测试按钮**：对指定存储做 `PUT → GET → DELETE` 探针（只在手动点击时发请求，不落业务数据）。
+- **保留期**：默认 3 天（`QLIKEAPI_TASK_TTL` / `QLIKEAPI_TASK_LINK_TTL` = `259200`）；建议同时在 bucket 上配一条
+  R2 生命周期规则（`deleteObjectsTransition` `Age` = `259200` 秒），这样 `uploads/` 下素材也会 3 天自动删。
+- **免费额度**：R2 每月 10 GB 存储、100 万次 Class A（写/列）、1000 万次 Class B（读）、出流量免费；
+  额度按 **Cloudflare 账号** 算，同账号多个 bucket 不叠加 —— 要叠加免费量得用多个账号。
+- 接口：`GET /api/settings/storage`、`POST /api/settings/storage`、`POST /api/settings/storage/test`。

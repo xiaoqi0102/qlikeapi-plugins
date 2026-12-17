@@ -89,7 +89,7 @@ curl -s http://127.0.0.1:18673/v1/images/edits \
 | 可选 | DELETE | `/v1/images/tasks/{id}` |
 
 - **只对访问令牌（`kind=token`）开放**：内部主密钥（New API 用的那把）调异步会回 `400`。
-- 任务存在 `image_tasks` 表；单令牌同时 8 个进行中任务（超了 `429`），后台 6 路并发，结果保留 24h。
+- 任务存在 `image_tasks` 表；单令牌同时 8 个进行中任务（超了 `429`），后台 6 路并发，结果保留 24h（默认；本实例 3 天，`QLIKEAPI_TASK_TTL`）。配了 R2 时结果图存 R2、`url` 可直给 `https://cdn.<域名>/tasks/…`。
 - 失败只记在任务的 `error` 里（HTTP 仍是 `200`），不扣本站费用。
 - **完整调用文档**（字段表、状态机、curl/Python/Node/PHP 示例、错误码、FAQ、迁移对照）：
   [`docs/async-image-api.md`](async-image-api.md)。
@@ -250,6 +250,9 @@ gemini 与 gpt 常常不同组）—— 同一个渠道里放多组密钥，路�
 | POST | `/api/sites/import-env` | 从只读挂载的宿主机 `.env` 导入站点凭据 |
 | POST | `/api/health/run` | 跑一轮渠道健康检查 |
 | GET | `/api/sysinfo` | 版本、库路径、计数、加密健康度、熔断参数 |
+| GET | `/api/settings/storage` | 对象存储（R2）列表（密钥只回掩码）、最近 3 天用量、是否来自环境变量 |
+| POST | `/api/settings/storage` | `{"stores":[…]}` 保存存储列表（多个时轮询上传；`secret_key` 留空=不改） |
+| POST | `/api/settings/storage/test` | 连通性自检：对指定 `id` 或表单草稿做 `PUT → GET → DELETE` 探针 |
 
 ---
 

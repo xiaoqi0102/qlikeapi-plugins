@@ -35,10 +35,11 @@
 ## 2. 图床候选链
 
 按顺序依次尝试，**第一个成功即用**；同一次请求里相同的图只上传一次（sha256 去重）。
-默认链 `imgbb → litterbox(72h) → uggu`。
+默认链 `r2（自建，配了才进链）→ imgbb → litterbox(72h) → uggu`；链路在面板「设置 → 图床」里调整，配了自建 R2 就排第一。
 
 | 图床 | 端点 | 关键字段 | 有效期 | 备注 |
 |---|---|---|---|---|
+| **自建 R2** | 网关直接 PUT 到自家 bucket（`uploads/<日期>/<随机>.<ext>`） | 无需 Key（走 `QLIKEAPI_R2_*` / 控制台「对象存储」页的存储列表） | 3 天（到期自动清理） | 多个 R2 时轮询上传；配了公网域名直接给 `https://cdn.<域名>/uploads/…` |
 | ImgBB | `api.imgbb.com/1/upload?key=…` | `image`（base64） | 长期 | 需要 API Key，Key 加密存库、界面只显掩码 |
 | Litterbox | `litterbox.catbox.moe/resources/internals/api.php` | **`reqtype=fileupload`（必带）**、`time=1h/12h/24h/72h`、`fileToUpload` | 1~72h 可选 | 免费临时图床，最常用 |
 | Uguu | `uguu.se/upload.php` | **`files[]`（带方括号）** | ≈3 小时 | 返回域名在 `d./h./n.` 之间**轮换**，不能硬编码 |
@@ -55,7 +56,7 @@ Catbox / 0x0.st 仍保留在面板里可手动开启（网络环境会变），�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `false` | 总开关；关闭时 `url` 型渠道遇 base64 直接本地 400 并说明原因 |
-| `chain` | `["imgbb","litterbox","uguu"]` | 候选顺序（面板每行有**独立启用/停用开关**，点一下立刻生效、不用再点保存；也可上下移；**手动清空就保持空**，不会偷偷塞回默认链） |
+| `chain` | `["r2","imgbb","litterbox","uguu"]`（`r2` 未配置时自动跳过） | 候选顺序（面板每行有**独立启用/停用开关**，点一下立刻生效、不用再点保存；也可上下移；**手动清空就保持空**，不会偷偷塞回默认链） |
 | `imgbb_key` | `""` | 加密落库（`crypto.py`）；接口只回掩码 |
 | `litterbox_time` | `72h` | 1h / 12h / 24h / 72h |
 | `max_mb` | `20` | 单张参考图上限，超了本地 400（不白等上传） |

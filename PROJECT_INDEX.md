@@ -36,6 +36,8 @@
 | 改前端页面 / 样式 | `app/static/`；改样式前先读 `docs/DESIGN-SYSTEM.md`，改完跑 `make ui-lint` |
 | 改素材中转（`POST /v1/files`） | `app/media.py`、`docs/IMAGEHOST.md` |
 | 改站点余额取数 | `app/balances.py` |
+| 改对象存储（R2）/ 多存储聚合 / 前端「对象存储」页 | `app/objectstore.py`、`app/admin.py`（`/api/settings/storage*`）、`app/static/js/app.js`（`loadStorage`/`r2Form`）、`docs/CONFIGURATION.md` 第 8 节 |
+| 改异步生图任务 / 镜像 / 保留期 | `app/imagetasks.py`、`docs/async-image-api.md` |
 | 尺寸换算（客户端像素 → 上游实际尺寸） | 代码在 `app/utils.py`：`snap_size()`（GPT 系就近吸附；`protocols.py:24` 以 `snap_size = utils.snap_size` 复用，出图路径 `protocols.py:601/647` 调用）；Gemini 原生面另走 `utils.gemini_plan()`。说明文档 `docs/SIZE-MAPPING.md` |
 | 参考图转公网直链 / 内联 base64 | `app/imagehost.py`、`docs/IMAGEHOST.md` |
 | 查 HTTP 接口对外长什么样 | `docs/API.md`；在线页 `/api-docs`（源 `docs/api-docs.md`） |
@@ -48,7 +50,7 @@
 ## 三条铁律（改任何代码都不能破，详见 `AGENTS.md`）
 
 1. **缺 prompt 直接 400** —— 绝不回落默认提示词（否则真出图、真扣费）。
-2. **图片不落盘、不转存** —— b64 或上游 URL 原样回给客户端。
+2. **同步生图不落盘、不转存** —— 统一入口 b64 或上游 URL 原样回给客户端；异步任务面（`async=true`）例外：按设计镜像到本机/对象存储（R2）。
 3. **探活一律零成本** —— 探活前递归抹掉一切提示词字段，用 4xx 判定「链路可达」。
 
 ## 两条容易想当然的（已核实）

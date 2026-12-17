@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg)](Dockerfile)
-[![Tests](https://img.shields.io/badge/tests-464%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-496%20passed-brightgreen.svg)](tests/)
 
 </div>
 
@@ -51,6 +51,7 @@
 | **密钥池与轮换** | 一个渠道可配多把 key（换行分隔），按轮换使用，失败自动冷却 |
 | **落库加密** | 渠道密钥 / 站点令牌入库即加密（Encrypt-then-MAC，纯标准库实现），历史明文自动迁移 |
 | **访问令牌** | 一把令牌 = 一个调用方：额度、过期、限模型、限渠道、IP 白名单、启停，按令牌记账 |
+| **对象存储（R2）** | 异步生图结果与参考素材可存 Cloudflare R2（多个存储轮询上传、失败自动换下一家）；bucket 绑自定义域名后 `url` 直给公网直链；控制台「对象存储」页配置，3 天到期自动清理 |
 | **控制台** | 渠道/令牌/路由/价格/日志/用量/站点余额全套页面；深浅色主题、本地自托管前端库（离线可用） |
 | **零依赖运维** | 单个容器 + 一个 SQLite 文件，不需要 Redis/Postgres |
 
@@ -191,6 +192,10 @@ qlikeapi-plugins/
 │   ├── store.py                # SQLite 数据层（渠道/令牌/路由/价格/日志/站点）
 │   ├── crypto.py               # 落库密钥加密（标准库 Encrypt-then-MAC）
 │   ├── balances.py             # 站点余额取数器（插件式）
+│   ├── objectstore.py          # 对象存储后端（Cloudflare R2 / S3 兼容，多存储轮询）
+│   ├── imagetasks.py           # 异步生图任务面（提交/轮询/取图/镜像/清理）
+│   ├── media.py                # 素材上传中转（/v1/files → 公网直链）
+│   ├── imagehost.py            # 参考图形态适配（base64 ↔ 公网直链）
 │   ├── channels/               # ★ 渠道插件目录（加新渠道只动这里）
 │   ├── static/                 # 控制台前端
 │   │   ├── css/                #   tokens.css（设计变量）+ ui-kit.css（组件样式）
@@ -198,7 +203,7 @@ qlikeapi-plugins/
 │   │   ├── ui-kit.html         #   组件库展示页（/ui-kit，每个组件都能真点）
 │   │   └── vendor/             #   本地自托管：Bootstrap 5 / Tabler Icons / Chart.js
 │   └── requirements.txt
-├── tests/                      # pytest：464 个用例，零网络零成本
+├── tests/                      # pytest：496 个用例，零网络零成本
 ├── scripts/                    # 运维/验收脚本（零成本验证）
 ├── docs/                       # 架构、插件开发、API、配置、部署、路线图
 ├── AGENTS.md                   # ★ 接手本项目的 AI 必读（三条铁律 + 检索/改动规则）
