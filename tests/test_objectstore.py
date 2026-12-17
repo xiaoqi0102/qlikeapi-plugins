@@ -49,3 +49,31 @@ def test_sigv4_headers_are_stable_and_sensitive(monkeypatch):
     assert h3["Authorization"] != auth                  # 正文变了签名必须变
     h4 = objectstore._sign_headers("GET", "tasks/x.png", b"", "", now=now)
     assert "content-type" not in h4 and h4["Authorization"] != auth
+
+
+def test_media_r2_station_uploads_to_bucket_and_returns_public_url(monkeypatch):
+    """素材中转：r2 站点直接 PUT 到自家 bucket（uploads/<日期>/<随机>.<ext>），返回公网直链。"""
+    from app import media, objectstore
+
+    _env(monkeypatch)
+    monkeypatch.setenv("QLIKEAPI_R2_PUBLIC_BASE", "https://cdn.example.com")
+    put: list[tuple[str, str]] = []
+    monkeypatch.setattr(objectstore, "put_bytes",
+                        lambda key, data, ctype="": put.append((key, ctype)) or len(data))
+    url, exp = media._put_r2(b"hello", "image/png", "a.png", "image")
+    assert url.startswith("https://cdn.example.com/uploads/") and url.endswith(".png")
+    assert exp == ""
+    assert put and put[0][1] == "image/png"
+    assert put[0][0].startswith("uploads/") and put[0][0].endswith(".png")
+
+
+def test_media_chain_prefers_r2_only_when_enabled(monkeypatch):
+    from app import media
+
+    _env(monkeypatch)
+    cfg = {"enabled": True, "chain": list(media.DEFAULT_CHAIN), "hosts": {}}
+    assert media.chain_for("image", cfg)[0] == "r2"
+    for k in ("QLIKEAPI_R2_ACCOUNT_ID", "QLIKEAPI_R2_BUCKET",
+              "QLIKEAPI_R2_ACCESS_KEY", "QLIKEAPI_R2_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    assert "r2" not in media.chain_for("image", cfg)

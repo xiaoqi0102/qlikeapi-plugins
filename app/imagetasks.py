@@ -148,6 +148,7 @@ def _run(tid: str, body: dict, access: dict | None, edit: bool) -> None:
         files.extend([None] * (len(data) - len(files)))
     _mirror_urls(tid, data, files)                     # URL 型结果镜像到本机 + 签名直链
     objects = _upload_objects(tid, files)              # 配了 R2：上传对象存储并删本地文件
+    _apply_public_urls(data, objects)                  # 配了公网域名：url 直接给 R2 直链
     payload["data"] = data
     _update(tid, status="completed", progress=100, finish_at=now, provider=provider,
             result=json.dumps(payload, ensure_ascii=False)[:200000],
@@ -340,6 +341,20 @@ def _upload_objects(tid: str, files: list[str | None]) -> list[str | None]:
             pass
         print(f"[imagetask] {tid} #{i} → r2:{key} ({nbytes} B)", flush=True)
     return objs
+
+
+def _apply_public_urls(data: list[dict], objects: list[str | None]) -> None:
+    """bucket 绑了自定义域名时，把 `url` 换成 R2 公网直链（客户端直连 CF CDN，不占网关带宽）。
+
+    签名直链仍保留在 `url_gateway`（对象还在时可用，作为兜底）；没配公网域名就什么都不改。
+    """
+    for i, key in enumerate(objects):
+        if not key or i >= len(data) or not isinstance(data[i], dict):
+            continue
+        pu = objectstore.public_url(key)
+        if pu:
+            data[i]["url"] = pu
+            data[i]["url_r2"] = pu
 
 
 def _stream_object(key: str):

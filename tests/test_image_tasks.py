@@ -386,3 +386,27 @@ def test_r2_upload_failure_keeps_local_file(client, token, make_provider, fake_u
     assert row["status"] == "completed" and row["files"] and not row["objects"]
     c = client.get(f"/v1/images/tasks/{tid}/content?index=0", headers=_hdr(token))
     assert c.status_code == 200 and c.content[:4] == b"\x89PNG"
+
+
+def test_r2_public_base_rewrites_url_to_cdn(
+        client, token, make_provider, fake_upstream, tmp_path, monkeypatch):
+    """bucket 绑了自定义域名：结果 url 直接给 R2 公网直链，签名直链留在 url_gateway 兜底。"""
+    from app import imagetasks, objectstore
+
+    _r2_env(monkeypatch)
+    monkeypatch.setenv("QLIKEAPI_R2_PUBLIC_BASE", "https://cdn.example.com")
+    monkeypatch.setattr(objectstore, "put_bytes", lambda key, data, ctype="": len(data))
+    monkeypatch.setattr(imagetasks, "_fetch_image", _fake_fetch(tmp_path))
+
+    make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
+    fake_upstream(200, {"data": [{"url": "https://k.example.com/9.png"}]}, '{"data":[]}')
+    r = client.post("/v1/images/generations",
+                    json={"model": "gpt-image-2", "prompt": "x", "async": True}, headers=_hdr(token))
+    tid = r.json()["id"]
+    row = _wait(tid)
+    assert row["status"] == "completed"
+    d = client.get(f"/v1/images/tasks/{tid}", headers=_hdr(token)).json()
+    item = d["result"]["data"][0]
+    assert item["url"] == f"https://cdn.example.com/tasks/{tid}/0.png"
+    assert item["url_r2"] == item["url"]
+    assert "/v1/images/tasks/" in item["url_gateway"]

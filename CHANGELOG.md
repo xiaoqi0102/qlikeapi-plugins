@@ -1,3 +1,18 @@
+## 2026-12-17 — v3.25.0：R2 公网直链（cdn.qlike.dpdns.org）+ 参考素材也走 R2 + 保留期 3 天
+
+- **自定义域名**：新账号加域 `qlike.dpdns.org`，给 bucket 绑了 `cdn.qlike.dpdns.org`（R2 custom domain，
+  CF 自动建 CNAME → public.r2.dev；初始化约 1 分钟，期间 1014 属正常）。配 `QLIKEAPI_R2_PUBLIC_BASE` 后：
+  异步生图结果 `url` 直接给 `https://cdn.qlike.dpdns.org/tasks/<tid>/<i>.<ext>`（直连 CF CDN，不占网关带宽），
+  签名直链保留在 `url_gateway` 兜底。
+- **参考素材上传走 R2**（`/v1/files`，小琪AI 参考素材）：`media.STATIONS` 新增 `r2` 站点并置于链路首位
+  （`uploads/<YYYYMMDD>/<随机>.<ext>` → 公网直链，不需要 Key，凭据走 `QLIKEAPI_R2_*` 环境变量）；
+  `imagehost.HOSTS` 同步加 `r2`（base64→公网直链的自动转换也优先落 R2）。`?target=r2` 可强制指定。
+- **保留期 3 天**：`QLIKEAPI_TASK_TTL` / `QLIKEAPI_TASK_LINK_TTL` = 259200；同时给 bucket 配了 R2
+  生命周期规则 `expire-3d`（`deleteObjectsTransition` Age 259200s），`uploads/` 下素材也 3 天自动删。
+- **测试**：新增 4 例（公网域名改写 `url`、`_put_r2` 上传、链路仅在 R2 启用时优先 r2），`make check` 全绿。
+- **zone 设置坑**：新 zone 默认开着 Browser Integrity Check，`Python-urllib` 这类 UA 会被回 `403 error code 1010`
+  （上游/客户端拉图会挂）→ 已把 `qlike.dpdns.org` 的 `browser_check` 关掉，实测 python-requests / node / curl / Python-urllib 全部 200。
+
 ## 2026-12-17 — v3.24.0：图片存对象存储（Cloudflare R2）
 
 img 站图片原先只落本机 `/data/task-images/`，随 24h TTL 一起删。接 R2 后对象存云端，不占服务器磁盘、

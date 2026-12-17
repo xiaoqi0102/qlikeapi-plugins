@@ -581,13 +581,14 @@ curl -s -X POST https://img.qlike.top/v1/images/generations \
 |---|---|---|---|
 | 单令牌同时进行中的任务 | **8** | 超了提交直接 `429` | `QLIKEAPI_ASYNC_MAX_ACTIVE` |
 | 后台并发生图线程 | **6** | 队列里的任务按顺序占用线程 | `QLIKEAPI_ASYNC_WORKERS` |
-| 任务 / 结果保留 | **24 小时**（本实例配 7 天） | 到期任务行 + 落盘图片 + R2 对象一起清 | `QLIKEAPI_TASK_TTL` |
+| 任务 / 结果保留 | **24 小时**（本实例配 3 天） | 到期任务行 + 落盘图片 + R2 对象一起清 | `QLIKEAPI_TASK_TTL` |
 | 清理定时器 | 每 **10 分钟** | 空闲时也清；不靠「下次请求顺手清」 | `QLIKEAPI_CLEAN_INTERVAL` |
 | 渠道级并发闸门 | 按渠道 `max_concurrency` | 渠道满时换下一档渠道，而不是傻等 | 渠道 `options` |
 | 取图镜像 | 开（`add`） | 任务完成时把上游图下载到本机，给签名直链 | `QLIKEAPI_IMAGE_MIRROR`（off 关闭） |
 | 对象存储（R2） | 关（不配即本机磁盘） | 配齐 4 个 `QLIKEAPI_R2_*` 后图片存 R2、删本地文件，取图从 R2 流式回 | `QLIKEAPI_R2_ACCOUNT_ID` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` |
+| R2 公网域名 | 空（继续走网关签名直链） | bucket 绑了自定义域名时填它，结果 `url` 直接给 `https://cdn.…/tasks/…` | `QLIKEAPI_R2_PUBLIC_BASE` |
 | 单张镜像上限 | 60 MB | 超过就不镜像（只留实时转发） | `QLIKEAPI_MIRROR_MAX_MB` |
-| 签名直链有效期 | 24 小时（本实例配 7 天） | 与任务 TTL 同寿命 | `QLIKEAPI_TASK_LINK_TTL` |
+| 签名直链有效期 | 24 小时（本实例配 3 天） | 与任务 TTL 同寿命 | `QLIKEAPI_TASK_LINK_TTL` |
 | 单次查询超时 | 无（查询很快） | 轮询接口只读库 | — |
 
 **给客户端的建议**：

@@ -311,7 +311,7 @@ curl -s -o out.png "https://img.qlike.top/v1/images/tasks/imgtask_ab12…/conten
   `…/v1/images/tasks/{id}/content?index=0`（带 `mime_type` / `bytes`），不会把几 MB 的 base64 塞进响应。
 - **任务归属令牌**：用别的令牌查同一个任务号一律 `404`（不泄露存在性）。
 - 限制：单个令牌同时最多 **8 个**进行中的任务（超了 `429`，等前面完成再提交）；后台默认 **6 路并发**。
-- 结果保留 **24 小时**（`QLIKEAPI_TASK_TTL` 可调；本实例配 7 天），过期后任务、落盘文件与对象存储（R2）里的对象一起清掉。
+- 结果保留 **24 小时**（`QLIKEAPI_TASK_TTL` 可调；本实例配 3 天），过期后任务、落盘文件与对象存储（R2）里的对象一起清掉。
 - **图链**：任务完成时网关把图镜像到本机，`result.data[].url` 直接给网关签名直链（走 EdgeOne、**不用带 Authorization**），
   上游原链保留在 `url_origin`。国内直连 `img*.lowseek.net` 只有 2~6 KB/s 的问题因此不再影响下载（详见完整文档 §7.4）。
 - 排障：控制台「日志」里提交时有一行 `kind=client`、路径 `/v1/images/async`（带任务号），

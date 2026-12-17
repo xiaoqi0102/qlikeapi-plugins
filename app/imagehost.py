@@ -35,7 +35,7 @@ import uuid
 
 import httpx
 
-from . import crypto, store, utils
+from . import crypto, objectstore, store, utils
 
 UA = "qlikeapi-plugins/1.0 (+https://github.com/xiaoqi0102/qlikeapi-plugins)"
 
@@ -56,6 +56,10 @@ HOSTS: dict[str, dict] = {
     "zero_x0": {"label": "0x0.st", "endpoint": "https://0x0.st",
                 "ttl": "数十天（按体积）", "needs_key": False,
                 "note": "文档实测服务端已关闭上传（503 公告）→ 默认不启用"},
+    # 自建 Cloudflare R2（网关自己的 bucket）：公网直链走 cdn 自定义域名，3 天后自动清理
+    "r2": {"label": "自建 R2 图床", "endpoint": "https://cdn.qlike.dpdns.org",
+           "ttl": "3 天（到期自动清理）", "needs_key": False,
+           "note": "网关直传自家 R2（uploads/…）；凭据走 QLIKEAPI_R2_* 环境变量，不需要在面板配 Key"},
     # 上游自托管文件站（R2 后端）：直链就在自家存储上，比免费图床稳；Key 复用「素材中转」页配的那把
     "sudashui_files": {"label": "速搭水文件站（R2）", "endpoint": "https://files.sudashuiapi.com",
                        "ttl": "签名直链，约 2 小时", "needs_key": False,
@@ -65,7 +69,7 @@ HOSTS: dict[str, dict] = {
                     "note": "上游自托管 CDN；Key 复用「素材中转 → 佳速」里配的那把"},
 }
 
-DEFAULT_CHAIN = ["imgbb", "litterbox", "uguu"]
+DEFAULT_CHAIN = ["r2", "imgbb", "litterbox", "uguu"]
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_MB = 20
 
@@ -161,6 +165,8 @@ def chain_of(cfg: dict | None = None) -> list[str]:
     for h in cfg.get("chain") or []:
         if h not in HOSTS:
             continue
+        if h == "r2" and not objectstore.enabled():
+            continue                                   # 自建 R2 没配环境变量就不进链路
         if HOSTS[h]["needs_key"] and not cfg.get("imgbb_key"):
             continue
         out.append(h)
@@ -341,7 +347,7 @@ def upload(raw: bytes, mime: str, host: str, cfg: dict | None = None,
                        files={"fileToUpload": _file_entry(raw, mime, name)})
         elif host == "zero_x0":
             r = c.post(ep, files={"file": _file_entry(raw, mime, name)})
-        elif host in ("sudashui_files", "jiasu_media"):
+        elif host in ("sudashui_files", "jiasu_media", "r2"):
             # 上游自托管文件站（R2 / CDN）：发给 media 的站点上传器，Key 复用「素材中转」配置。
             # 延迟导入：media 反过来 import imagehost，模块级导入会成环。
             from . import media as _media

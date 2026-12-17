@@ -51,7 +51,7 @@ import urllib.parse
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import crypto, imagehost, relay, store
+from . import crypto, imagehost, objectstore, relay, store
 
 router = APIRouter()
 
@@ -65,10 +65,24 @@ HOST_TTL_SECONDS: dict[str, int | None] = {
     "uguu": 3 * 3600,
     "catbox": None,
     "zero_x0": 60 * 86400,
+    "r2": 3 * 86400,          # 自建 R2：3 天，到期由 bucket 生命周期规则 + 网关清理一起删
 }
 
 #: 上游自托管文件站：比免费图床稳，且直链就在上游自家 CDN 上（视频/音频首选）
 STATIONS: dict[str, dict] = {
+    "r2": {
+        "label": "自建 R2 图床",
+        "endpoint": "https://cdn.qlike.dpdns.org",
+        "key_field": "",
+        "field": "file",
+        "limit_mb": 60,
+        "limit_mb_by_kind": {"image": 60, "video": 100, "audio": 30},
+        "kinds": ("image", "video", "audio"),
+        "ttl": "自建 R2（3 天，到期自动清理）",
+        "note": "网关直接 PUT 到自家 Cloudflare R2 bucket（qlike-images/uploads/…），返回 cdn 域名公网直链；"
+                "不需要 Key，凭据走 QLIKEAPI_R2_* 环境变量",
+        "doc": "",
+    },
     "sudashui_files": {
         "label": "速搭水文件站",
         "endpoint": "https://files.sudashuiapi.com",
@@ -102,11 +116,13 @@ TARGET_ALIASES = {
     "sd": "sudashui_files", "files.sudashuiapi.com": "sudashui_files",
     "jiasu": "jiasu_media", "jiasu_media": "jiasu_media", "佳速": "jiasu_media",
     "jiasuapi": "jiasu_media", "ai.jiasuapi.com": "jiasu_media",
+    "r2": "r2", "自建": "r2", "自建r2": "r2", "cdn": "r2",
+    "cdn.qlike.dpdns.org": "r2",
     "imgbb": "imgbb", "litterbox": "litterbox", "uguu": "uguu",
     "auto": "", "": "", "默认": "",
 }
 
-DEFAULT_CHAIN = ["sudashui_files", "jiasu_media", "imgbb", "uguu"]
+DEFAULT_CHAIN = ["r2", "sudashui_files", "jiasu_media", "imgbb", "uguu"]
 
 #: 面板「编辑」能改的字段（存在 settings["hosts"][站点id]，Key 加密落库）
 HOST_FIELDS = ("label", "endpoint", "ttl", "note", "limit_mb", "kinds", "field")
@@ -310,7 +326,10 @@ def chain_for(kind: str, cfg: dict | None = None, target: str = "") -> list[str]
             continue
         if kind not in meta.get("kinds", ("image",)):
             continue
-        if h in STATIONS or imagehost.HOSTS.get(h, {}).get("needs_key"):
+        if h == "r2":
+            if not objectstore.enabled():
+                continue
+        elif h in STATIONS or imagehost.HOSTS.get(h, {}).get("needs_key"):
             if not _key_of(h, cfg):
                 continue
         out.append(h)
@@ -443,9 +462,28 @@ def _outbound_desc(host: str, filename: str, mime: str, size: int, kind: str) ->
             "data": data, "host": host, "host_label": meta["label"]}
 
 
+def _put_r2(raw: bytes, mime: str, filename: str, kind: str) -> tuple[str, str]:
+    """上传素材到自家 R2 bucket：`uploads/<YYYYMMDD>/<随机>.<ext>` → 公网直链。"""
+    if not objectstore.enabled():
+        raise imagehost.UploadFailed("自建 R2: 未配置（缺 QLIKEAPI_R2_* 环境变量）")
+    ext = os.path.splitext(filename or "")[1].lower() or imagehost.MIME_EXT.get(
+        (mime or "").lower()) or ".bin"
+    key = f"uploads/{time.strftime('%Y%m%d')}/{os.urandom(8).hex()}{ext}"
+    url = objectstore.public_url(key)
+    if not url:
+        raise imagehost.UploadFailed("自建 R2: 未配置公网域名（QLIKEAPI_R2_PUBLIC_BASE）")
+    try:
+        objectstore.put_bytes(key, raw, mime or "application/octet-stream")
+    except Exception as exc:                           # noqa: BLE001
+        raise imagehost.UploadFailed(f"自建 R2: 上传失败 {exc}") from exc
+    return url, ""
+
+
 def _post_station(host: str, raw: bytes, mime: str, filename: str, kind: str,
                   cfg: dict) -> tuple[str, str]:
     """把素材 POST 到上游自托管文件站，返回 (公网直链, 站方给的过期说明)。"""
+    if host == "r2":
+        return _put_r2(raw, mime, filename, kind)
     s = host_meta(host, cfg)          # 面板「编辑」改过的地址 / 字段名在这里生效
     label = s.get("label") or host
     key = _key_of(host, cfg)
@@ -557,7 +595,7 @@ def _expires_info(host: str, cfg: dict, station_expires: str = "",
                     station_expires = a["expires_at"]
         if station_expires:
             return f"{host_meta(host, cfg)['ttl']}｜站方 expiresAt={station_expires}", None
-        return host_meta(host, cfg)["ttl"], None
+        return host_meta(host, cfg)["ttl"], HOST_TTL_SECONDS.get(host)
     label = host_meta(host, cfg).get("ttl") or ""
     if host == "litterbox":
         raw = str(cfg.get("litterbox_time") or "72h").strip().lower()
