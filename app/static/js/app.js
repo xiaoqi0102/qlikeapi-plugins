@@ -109,10 +109,11 @@ const TITLES = {overview:['概览','图片协议转换网关运行状态'], usag
   logs:['生成日志','图片（本网关）+ 视频（New API）统一时间轴；分类标签可筛，素材转换已拆到素材日志'],
   jobs:['异步任务','fal 队列任务记录'], materials:['素材日志','两类分开：客户端主动上传 + 生成时自动转换（base64 ↔ 公网直链）'],
   tokens:['访问令牌','发给客户端的 API key：可限额度、限模型、限渠道、限 IP'],
-  balances:['站点余额','上游站点余额（只读查询）'], settings:['设置','账号与运行信息']};
+  balances:['站点余额','上游站点余额（只读查询）'], storage:['对象存储','Cloudflare R2 存储：可配多个轮询使用'],
+  settings:['设置','账号与运行信息']};
 const LOADERS = {overview:'loadOverview', usage:'loadUsage', providers:'loadProviders', models:'loadModels',
   plugins:'loadPlugins', logs:'loadLogs', materials:'loadMaterials', jobs:'loadJobs', balances:'loadBalances', tokens:'loadTokens',
-  settings:'loadSettings'};
+  storage:'loadStorage', settings:'loadSettings'};
 
 function show(view) {
   state.view = view;
@@ -2629,6 +2630,167 @@ const act = {
     const r = await api('/api/settings/media', {method: 'POST', body: {hosts: {[id]: {_reset: true}}}});
     if (r && r.ok) { closeModal(); toast('已恢复默认：' + id); act.loadMedia(); }
     else toast('恢复默认失败', true);
+  },
+
+  /* -------------------- 对象存储（R2） -------------------- */
+  async loadStorage() {
+    const box = $('#r2Box'); if (!box) return;
+    const r = await api('/api/settings/storage');
+    if (!r || !r.ok || !r.data) { box.innerHTML = '<div class="hint">读取失败</div>'; return; }
+    state.storage = r.data;
+    box.innerHTML = act.r2Table(r.data);
+    const note = $('#r2Note');
+    if (note) note.innerHTML = `
+      <p class="hint mb-2">异步生图结果（<span class="mono">tasks/…</span>）与参考素材（<span class="mono">uploads/…</span>）都存在这里；
+        <b>配了多个存储时按列表顺序轮询上传</b>，某家失败自动换下一家；对象 3 天到期由桶的生命周期规则清理。</p>
+      <p class="hint mb-2">凭据填法：Cloudflare 控制台 → R2 → Manage API Tokens → 建 Object Read &amp; Write 令牌，
+        <span class="mono">Access Key ID</span> 填令牌 ID，<span class="mono">Secret Access Key</span> 填令牌值的 SHA-256（不是面板上那串）。</p>
+      <p class="hint mb-0">公网域名：bucket 绑了自定义域名才填（如 <span class="mono">https://cdn.example.com</span>）；不填就继续走网关签名直链。</p>`;
+  },
+
+  r2Table(d) {
+    const stores = d.stores || [], stats = d.stats || {};
+    if (!stores.length) return emptyBox('还没有配置 R2 存储（点右上角「添加存储」，或继续用环境变量那一套）', 'ti-database');
+    return `<div class="table-wrap mt-2"><table class="tb ih-tb">
+      <thead><tr><th>启用</th><th>名称 / Bucket</th><th>公网域名</th><th>账号 ID</th><th>最近 3 天</th><th class="ih-act">操作</th></tr></thead>
+      <tbody>${stores.map(s => {
+        const st = stats[s.id] || {};
+        const mb = (st.bytes || 0) / 1048576;
+        const bad = !s.complete;
+        return `<tr>
+          <td><div class="form-check form-switch ih-sw"><input class="form-check-input" type="checkbox" role="switch"
+               aria-label="${s.enabled ? '停用' : '启用'} ${esc(s.label)}" ${s.enabled ? 'checked' : ''}
+               onchange="act.r2Toggle('${esc(s.id)}', this.checked)"></div></td>
+          <td><b>${esc(s.label)}</b> ${s.enabled ? pill('ok dot', '已启用') : '<span class="chip">已停用</span>'}
+            ${bad ? ' <span class="chip warn">配置不完整</span>' : ''}${d.using_env ? ' <span class="chip">来自环境变量</span>' : ''}
+            <span class="ih-note">bucket <span class="mono">${esc(s.bucket || '—')}</span> · 前缀 <span class="mono">${esc(s.prefix || '')}</span></span></td>
+          <td class="ih-ep">${s.public_base ? `<a href="${esc(s.public_base)}" target="_blank" rel="noopener">${esc(s.public_base)}</a>` : '<span class="hint">—（走网关直链）</span>'}</td>
+          <td class="ih-ep">${esc(s.account_id || '—')}</td>
+          <td><span class="hint">${st.objects || 0} 个 · ${mb.toFixed(1)} MB</span></td>
+          <td class="ih-act">
+            <button class="btn btn-sm btn-outline-secondary" title="上移" aria-label="上移" onclick="act.r2Move('${esc(s.id)}',-1)"><i class="ti ti-arrow-up"></i></button>
+            <button class="btn btn-sm btn-outline-secondary" title="下移" aria-label="下移" onclick="act.r2Move('${esc(s.id)}',1)"><i class="ti ti-arrow-down"></i></button>
+            <button class="btn btn-sm btn-outline-secondary" title="PUT / GET / DELETE 探针自检" onclick="act.r2Test('${esc(s.id)}')"><i class="ti ti-plug-connected"></i> 测试</button>
+            <button class="btn btn-sm btn-outline-secondary" onclick="act.r2Form('${esc(s.id)}')"><i class="ti ti-pencil"></i> 编辑</button>
+            <button class="btn btn-sm btn-outline-secondary" title="删除" aria-label="删除" onclick="act.r2Delete('${esc(s.id)}')"><i class="ti ti-trash"></i></button>
+          </td></tr>`; }).join('')}</tbody></table></div>
+      <div class="hint mt-2" id="r2Msg"></div>`;
+  },
+
+  async r2Save(stores) {
+    const r = await api('/api/settings/storage', {method: 'POST', body: {stores}});
+    if (r && r.ok && r.data) {
+      state.storage = r.data;
+      const box = $('#r2Box'); if (box) box.innerHTML = act.r2Table(r.data);
+      toast('存储配置已保存');
+      return true;
+    }
+    toast((r && r.data && r.data.error && r.data.error.message) || '保存失败', true);
+    return false;
+  },
+
+  async r2Toggle(id, on) {
+    const d = state.storage; if (!d) return;
+    await act.r2Save((d.stores || []).map(s => ({...s, enabled: s.id === id ? on : s.enabled})));
+  },
+
+  async r2Move(id, dir) {
+    const d = state.storage; if (!d) return;
+    const stores = (d.stores || []).slice();
+    const i = stores.findIndex(s => s.id === id), k = i + dir;
+    if (i < 0 || k < 0 || k >= stores.length) return;
+    [stores[i], stores[k]] = [stores[k], stores[i]];
+    await act.r2Save(stores);
+  },
+
+  async r2Delete(id) {
+    const d = state.storage; if (!d) return;
+    const s = (d.stores || []).find(x => x.id === id) || {};
+    if (!confirm(`删除存储「${s.label || id}」？已存的对象不会被删，只是网关不再往它写。`)) return;
+    await act.r2Save((d.stores || []).filter(x => x.id !== id));
+  },
+
+  r2Form(id) {
+    const d = state.storage || {};
+    const s = (d.stores || []).find(x => x.id === id) ||
+      {id: '', label: '', account_id: '', bucket: '', access_key: '', public_base: '', prefix: 'tasks/', endpoint: '', enabled: true, secret_set: false, secret_masked: ''};
+    modal(id ? `编辑存储 · ${s.label || id}` : '添加 R2 存储', `
+      <div class="row g-3">
+        <div class="col-md-6"><label class="form-label">名称</label>
+          <input id="r2Label" class="form-control" value="${esc(s.label || '')}" placeholder="例如：账号 A（主）"></div>
+        <div class="col-md-6"><label class="form-label">Cloudflare Account ID</label>
+          <input id="r2Acct" class="form-control mono" value="${esc(s.account_id || '')}" placeholder="32 位十六进制"></div>
+        <div class="col-md-6"><label class="form-label">Bucket 名</label>
+          <input id="r2Bucket" class="form-control mono" value="${esc(s.bucket || '')}" placeholder="qlike-images"></div>
+        <div class="col-md-6"><label class="form-label">公网域名（可选）</label>
+          <input id="r2Pub" class="form-control mono" value="${esc(s.public_base || '')}" placeholder="https://cdn.example.com"></div>
+        <div class="col-md-6"><label class="form-label">Access Key ID</label>
+          <input id="r2Ak" class="form-control mono" value="${esc(s.access_key || '')}" autocomplete="off"></div>
+        <div class="col-md-6"><label class="form-label">Secret Access Key ${s.secret_set ? `（已配置 <span class="mono">${esc(s.secret_masked || '')}</span>，留空=不改）` : ''}</label>
+          <input id="r2Sk" class="form-control" type="password" autocomplete="new-password" placeholder="${s.secret_set ? '••••••••' : '粘贴 Secret Access Key'}"></div>
+        <div class="col-md-6"><label class="form-label">对象前缀</label>
+          <input id="r2Prefix" class="form-control mono" value="${esc(s.prefix || 'tasks/')}" placeholder="tasks/"></div>
+        <div class="col-md-6"><label class="form-label">S3 端点（可选）</label>
+          <input id="r2Ep" class="form-control mono" value="${esc(s.endpoint || '')}" placeholder="默认 https://<account>.r2.cloudflarestorage.com"></div>
+        <div class="col-12"><div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" id="r2Enabled" ${s.enabled ? 'checked' : ''}>
+          <label class="form-check-label" for="r2Enabled">启用这个存储（参与上传轮询）</label></div></div>
+      </div>
+      <div class="hint mt-3" id="r2FormMsg">多个存储按列表顺序轮询；某家失败自动换下一家。保存后<b>立即生效</b>。</div>
+    `, `
+      <button class="btn btn-outline-secondary" onclick="act.r2FormTest('${esc(s.id || '')}')"><i class="ti ti-plug-connected"></i> 测试连接</button>
+      <button class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+      <button class="btn btn-primary" onclick="act.r2FormSave('${esc(s.id || '')}')"><i class="ti ti-device-floppy"></i> 保存</button>
+    `);
+  },
+
+  r2FormRead() {
+    const v = sel => { const e = $(sel); return e ? e.value.trim() : ''; };
+    return {id: '', label: v('#r2Label'), account_id: v('#r2Acct'), bucket: v('#r2Bucket'),
+            public_base: v('#r2Pub'), access_key: v('#r2Ak'), secret_key: v('#r2Sk'),
+            prefix: v('#r2Prefix'), endpoint: v('#r2Ep'), enabled: $('#r2Enabled').checked};
+  },
+
+  async r2FormTest(id) {
+    const msg = $('#r2FormMsg');
+    const st = act.r2FormRead(); st.id = id || '';
+    if (msg) msg.textContent = '探针上传中…';
+    const r = await api('/api/settings/storage/test', {method: 'POST', body: {store: st}});
+    if (!r || !r.ok) {
+      const m = (r && r.data && r.data.error && r.data.error.message) || '测试失败';
+      if (msg) msg.innerHTML = '<span class="chip warn">' + esc(m) + '</span>';
+      return toast(m, true);
+    }
+    const d = r.data;
+    if (msg) msg.innerHTML = `✅ 探针通过（${d.ms} ms）` + (d.public_url ? ` · <a class="mono" href="${esc(d.public_url)}" target="_blank" rel="noopener">${esc(d.public_url)}</a>` : '');
+    toast('连接测试通过');
+  },
+
+  async r2FormSave(id) {
+    const d = state.storage || {stores: []};
+    const f = act.r2FormRead();
+    const stores = (d.stores || []).map(s => ({...s}));
+    if (id) {
+      const i = stores.findIndex(s => s.id === id);
+      if (i >= 0) stores[i] = {...stores[i], ...f, id}; else stores.push({...f, id});
+    } else {
+      stores.push(f);
+    }
+    if (await act.r2Save(stores)) closeModal();
+  },
+
+  async r2Test(id) {
+    const msg = $('#r2Msg');
+    if (msg) msg.textContent = '探针上传中…';
+    const r = await api('/api/settings/storage/test', {method: 'POST', body: {id}});
+    if (!r || !r.ok) {
+      const m = (r && r.data && r.data.error && r.data.error.message) || '测试失败';
+      if (msg) msg.innerHTML = '<span class="chip warn">' + esc(m) + '</span>';
+      return toast(m, true);
+    }
+    const d = r.data;
+    if (msg) msg.innerHTML = `✅ <b>${esc(id)}</b> 探针通过（${d.ms} ms）` + (d.public_url ? ` · <a class="mono" href="${esc(d.public_url)}" target="_blank" rel="noopener">${esc(d.public_url)}</a>` : '');
+    toast('连接测试通过：' + id);
   },
 
   /* -------------------- 异步任务 -------------------- */

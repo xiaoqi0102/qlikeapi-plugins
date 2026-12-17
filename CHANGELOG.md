@@ -1,3 +1,15 @@
+## 2026-12-17 — v3.26.0：多 R2 存储聚合 + 控制台「对象存储」配置页
+
+- **多存储聚合**（`objectstore.py` 重写）：存储列表存库（`settings` scope=`storage`，密钥加密），
+  上传在启用中的存储之间**轮询**（round-robin），某家失败自动换下一家；对象引用写成 `store_id|key`，
+  取图/删除按 store_id 找回对应存储（兼容没有 `|` 的老引用）。库里没配置时继续回退环境变量那一条。
+- **控制台新页「对象存储」**（`#storage`）：列出所有 R2 存储（名称 / bucket / 公网域名 / 账号 / 最近 3 天用量），
+  支持 添加 / 编辑 / 启用开关 / 上下移（轮询顺序）/ 测试（PUT→GET→DELETE 探针）/ 删除；
+  Secret 只回掩码，留空=不改。
+- **新接口**：`GET /api/settings/storage`、`POST /api/settings/storage`、`POST /api/settings/storage/test`
+  （最后一个是唯一会真发 R2 请求的动作，只在用户点「测试」时触发）。
+- **测试**：`tests/test_objectstore.py` 扩到 11 例（多存储轮询、故障切换、全失败报错、密钥加密/掩码、API 往返）。
+
 ## 2026-12-17 — v3.25.0：R2 公网直链（cdn.qlike.dpdns.org）+ 参考素材也走 R2 + 保留期 3 天
 
 - **自定义域名**：新账号加域 `qlike.dpdns.org`，给 bucket 绑了 `cdn.qlike.dpdns.org`（R2 custom domain，

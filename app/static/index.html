@@ -34,6 +34,7 @@
       <a class="item" href="#jobs" data-v="jobs"><i class="ti ti-hourglass"></i>异步任务</a>
       <a class="item" href="#balances" data-v="balances"><i class="ti ti-wallet"></i>站点余额</a>
       <div class="sep">系统</div>
+      <a class="item" href="#storage" data-v="storage"><i class="ti ti-database"></i>对象存储</a>
       <a class="item" href="#settings" data-v="settings"><i class="ti ti-settings"></i>设置</a>
     </nav>
     <div class="foot">
@@ -298,6 +299,24 @@
             <span class="chip mono">manual</span>（手工记账）。</p>
           <p class="hint mb-0">低余额预警：编辑站点 → extra 填 <code>{"threshold": 5}</code>；手工记账：<code>{"manual_balance": 88.5, "unit": "CNY"}</code>。</p>
         </div>
+      </div>
+    </section>
+
+    <!-- ================= 对象存储（R2） ================= -->
+    <section id="v-storage" hidden>
+      <div class="panel">
+        <header>
+          <h3><i class="ti ti-database"></i>对象存储（Cloudflare R2） <span class="hint">可配多个，按列表顺序轮询上传</span></h3>
+          <div class="acts">
+            <button class="btn btn-sm btn-outline-secondary" onclick="act.loadStorage()"><i class="ti ti-refresh"></i> 刷新</button>
+            <button class="btn btn-sm btn-primary" onclick="act.r2Form('')"><i class="ti ti-plus"></i> 添加存储</button>
+          </div>
+        </header>
+        <div class="body tight" id="r2Box"><div class="hint">加载中…</div></div>
+      </div>
+      <div class="panel" style="box-shadow:none;border-style:dashed">
+        <header style="border-bottom:0;padding-bottom:4px"><h3><i class="ti ti-info-circle"></i>说明</h3></header>
+        <div class="body" id="r2Note"></div>
       </div>
     </section>
 

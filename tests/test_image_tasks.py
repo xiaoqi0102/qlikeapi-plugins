@@ -328,11 +328,11 @@ def test_r2_upload_replaces_local_file_and_content_streams_from_object(
 
     def _put(key, data, content_type="application/octet-stream"):
         uploaded[key] = data
-        return len(data)
+        return "env", key
 
     monkeypatch.setattr(objectstore, "put_bytes", _put)
     monkeypatch.setattr(objectstore, "open_stream",
-                        lambda key: (_FakeResp(uploaded[key]), _FakeCli()))
+                        lambda ref: (_FakeResp(uploaded[objectstore.split_ref(ref)[1]]), _FakeCli()))
 
     make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})
     fake_upstream(200, {"data": [{"b64_json": PNG_B64}]}, '{"data":[]}')
@@ -341,7 +341,7 @@ def test_r2_upload_replaces_local_file_and_content_streams_from_object(
     tid = r.json()["id"]
     row = _wait(tid)
     assert row["status"] == "completed"
-    assert json.loads(row["objects"]) == [f"tasks/{tid}/0.png"]
+    assert json.loads(row["objects"]) == [f"env|tasks/{tid}/0.png"]
     assert not row["files"]                                  # 本地文件已删
     assert uploaded[f"tasks/{tid}/0.png"][:4] == b"\x89PNG"
     assert not list(Path(imagetasks._img_dir()).glob(f"{tid}*"))
@@ -395,7 +395,7 @@ def test_r2_public_base_rewrites_url_to_cdn(
 
     _r2_env(monkeypatch)
     monkeypatch.setenv("QLIKEAPI_R2_PUBLIC_BASE", "https://cdn.example.com")
-    monkeypatch.setattr(objectstore, "put_bytes", lambda key, data, ctype="": len(data))
+    monkeypatch.setattr(objectstore, "put_bytes", lambda key, data, ctype="": ("env", key))
     monkeypatch.setattr(imagetasks, "_fetch_image", _fake_fetch(tmp_path))
 
     make_provider(key="a", priority=20, model_map={"gpt-image-2": "gpt-image-2"})

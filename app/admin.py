@@ -485,6 +485,84 @@ async def api_media_test(request: Request):
             "attempts": trace["attempts"], "bytes": len(imagehost.TEST_PNG)}
 
 
+# ------------------------------------------------------------------ 对象存储（R2）设置
+
+def _storage_view() -> dict:
+    from . import objectstore
+
+    raw = objectstore.raw_stores()
+    db_cfg = store.get_settings(objectstore.SCOPE) or {}
+    return {"ok": True, "stores": [objectstore.mask_store(s) for s in raw],
+            "stats": objectstore.stats(), "enabled": objectstore.enabled(),
+            "using_env": not (db_cfg.get("stores") or []),
+            "default_prefix": objectstore.DEFAULT_PREFIX}
+
+
+@router.get("/settings/storage")
+async def api_storage_get(request: Request):
+    u, err = need_user(request)
+    if err:
+        return err
+    return _storage_view()
+
+
+@router.post("/settings/storage")
+async def api_storage_save(request: Request):
+    u, err = need_user(request)
+    if err:
+        return err
+    from . import objectstore
+
+    d = {}
+    try:
+        d = await request.json()
+    except Exception:
+        pass
+    items = (d or {}).get("stores")
+    if not isinstance(items, list):
+        return JSONResponse({"error": {"message": "stores 必须是数组"}}, status_code=400)
+    try:
+        objectstore.save_stores(items)
+    except Exception as exc:                            # noqa: BLE001
+        return JSONResponse({"error": {"message": f"保存失败：{exc}"}}, status_code=400)
+    return _storage_view()
+
+
+@router.post("/settings/storage/test")
+async def api_storage_test(request: Request):
+    """连通性自检：对指定存储（或未保存的表单草稿）PUT→GET→DELETE 一个探针对象。"""
+    u, err = need_user(request)
+    if err:
+        return err
+    from . import objectstore
+
+    d = {}
+    try:
+        d = await request.json()
+    except Exception:
+        pass
+    sid = str((d or {}).get("id") or "").strip()
+    st = None
+    if sid:
+        st = next((s for s in objectstore.raw_stores() if s["id"] == sid), None)
+    elif isinstance((d or {}).get("store"), dict):
+        st = dict(d["store"])
+        old = next((s for s in objectstore.raw_stores() if s["id"] == st.get("id")), None)
+        if old and not str(st.get("secret_key") or "").strip():
+            st["secret_key"] = old.get("secret_key", "")
+    if not st:
+        return JSONResponse({"error": {"message": "没找到这个存储（先保存，或把表单填完）"}}, status_code=404)
+    try:
+        res = objectstore.probe(st)
+    except Exception as exc:                            # noqa: BLE001
+        return JSONResponse({"ok": False, "error": {"message": f"{type(exc).__name__}: {exc}"}},
+                            status_code=400)
+    if not res.get("ok"):
+        return JSONResponse({"ok": False, "error": {"message": "PUT / GET / DELETE 探针未全部通过"},
+                             "probe": res}, status_code=400)
+    return {"ok": True, **res}
+
+
 @router.post("/providers")
 async def api_provider_upsert(request: Request):
     u, err = need_user(request)

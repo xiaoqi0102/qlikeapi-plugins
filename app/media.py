@@ -469,13 +469,13 @@ def _put_r2(raw: bytes, mime: str, filename: str, kind: str) -> tuple[str, str]:
     ext = os.path.splitext(filename or "")[1].lower() or imagehost.MIME_EXT.get(
         (mime or "").lower()) or ".bin"
     key = f"uploads/{time.strftime('%Y%m%d')}/{os.urandom(8).hex()}{ext}"
-    url = objectstore.public_url(key)
-    if not url:
-        raise imagehost.UploadFailed("自建 R2: 未配置公网域名（QLIKEAPI_R2_PUBLIC_BASE）")
     try:
-        objectstore.put_bytes(key, raw, mime or "application/octet-stream")
+        sid, key = objectstore.put_bytes(key, raw, mime or "application/octet-stream")
     except Exception as exc:                           # noqa: BLE001
         raise imagehost.UploadFailed(f"自建 R2: 上传失败 {exc}") from exc
+    url = objectstore.public_url(sid, key)
+    if not url:
+        raise imagehost.UploadFailed("自建 R2: 该存储没配公网域名（public_base）")
     return url, ""
 
 

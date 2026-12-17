@@ -329,17 +329,18 @@ def _upload_objects(tid: str, files: list[str | None]) -> list[str | None]:
         mime = {".jpg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
         key = f"{pre}{tid}/{i}{ext}"
         try:
-            nbytes = objectstore.put_file(key, p, mime)
+            sid, key = objectstore.put_file(key, p, mime)
+            nbytes = os.path.getsize(p)
         except Exception as e:                        # noqa: BLE001 —— 上传失败不能拖垮任务
             print(f"[imagetask] {tid} upload#{i} failed: {e!r}", flush=True)
             continue
-        objs[i] = key
+        objs[i] = objectstore.make_ref(sid, key)
         files[i] = None
         try:
             os.remove(p)
         except OSError:
             pass
-        print(f"[imagetask] {tid} #{i} → r2:{key} ({nbytes} B)", flush=True)
+        print(f"[imagetask] {tid} #{i} → r2[{sid}]:{key} ({nbytes} B)", flush=True)
     return objs
 
 
@@ -348,19 +349,20 @@ def _apply_public_urls(data: list[dict], objects: list[str | None]) -> None:
 
     签名直链仍保留在 `url_gateway`（对象还在时可用，作为兜底）；没配公网域名就什么都不改。
     """
-    for i, key in enumerate(objects):
-        if not key or i >= len(data) or not isinstance(data[i], dict):
+    for i, ref in enumerate(objects):
+        if not ref or i >= len(data) or not isinstance(data[i], dict):
             continue
-        pu = objectstore.public_url(key)
+        sid, key = objectstore.split_ref(ref)
+        pu = objectstore.public_url(sid, key)
         if pu:
             data[i]["url"] = pu
             data[i]["url_r2"] = pu
 
 
-def _stream_object(key: str):
+def _stream_object(ref: str):
     """本地没副本时从对象存储流式取图（签名直链仍由网关出，客户端无感）。"""
     try:
-        resp, client = objectstore.open_stream(key)
+        resp, client = objectstore.open_stream(ref)
     except Exception as e:                            # noqa: BLE001
         return JSONResponse({"error": {"message": f"对象存储取图失败：{e!r}",
                                        "type": "storage_error"}}, status_code=502)
